@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -74,6 +75,13 @@ type Worker struct {
 	auditNotifier      audit.Notifier
 	gpuDetector        *gpu.Detector
 	sharedFS           *pathutil.Space // Declared shared filesystem path space (C-108); none declared = no legal path
+	// rtspsUDPSupported declares that the configured ffmpeg honours an
+	// explicit UDP transport for encrypted RTSP. Stock ffmpeg pins rtsps to
+	// interleaved TCP, so the default refuses such a request before any
+	// connection (C-132, C-138). A supported build also writes each media
+	// send's destination and result to RFFMPEG_RTSPS_MEDIA_REPORT, because the
+	// SETUP response is inside TLS and the worker cannot observe it.
+	rtspsUDPSupported bool
 
 	// regMu guards id/client.workerID updates and serializes re-registration:
 	// poll failures and heartbeat failures can both trigger reregister()
@@ -87,6 +95,11 @@ type Worker struct {
 	// in-flight jobs so Stop can wait for their upload/cleanup to finish.
 	stopCh chan struct{}
 	jobsWG sync.WaitGroup
+
+	// pushLedgers holds the connection list of a running push job until its
+	// terminal report consumes it (C-134). Keyed by job ID: jobs run
+	// concurrently, so the list cannot live on the Worker itself.
+	pushLedgers sync.Map
 }
 
 // Config holds worker configuration
@@ -108,6 +121,13 @@ type Config struct {
 	CacheConfig                 CacheConfig  // Cache configuration
 	RetryConfig                 *RetryConfig // Retry configuration
 	SharedFSRoots               string       // Comma-separated roots of the shared filesystem path space (same declaration as the server)
+	// RTSPSUDPSupported declares that the configured ffmpeg honours an
+	// explicit UDP transport for encrypted RTSP (rtsps). It is a build
+	// capability, not a request preference: with false, an explicit UDP
+	// request fails as INFRA before any connection (C-132, C-133, C-138).
+	// With true, the build must also write per-send media evidence to
+	// RFFMPEG_RTSPS_MEDIA_REPORT (C-134, C-139).
+	RTSPSUDPSupported bool
 }
 
 // New creates a new worker
@@ -204,6 +224,7 @@ func New(cfg Config) (*Worker, error) {
 		activeJobs:                  make(map[string]context.CancelFunc),
 		heartbeatInterval:           cfg.HeartbeatInterval,
 		sharedFS:                    sharedFS,
+		rtspsUDPSupported:           cfg.RTSPSUDPSupported,
 		pollInterval:                cfg.PollInterval,
 		streamingCancelPollInterval: cfg.StreamingCancelPollInterval,
 		lastHeartbeatTime:           time.Now(),
@@ -1204,12 +1225,6 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 		defer execCancel()
 	}
 
-	// This attempt launches a fresh ffmpeg process: re-base the ETA baseline
-	// before any of its stderr reaches the parser. Retries report the same
-	// boundary through ExecuteWithRetry.
-	progressRouter.StartAttempt()
-
-	// Execute with appropriate handlers
 	var result ExecResult
 	var stdoutHandler StdoutHandler
 	var stdoutBatcher *StdoutBatcher
@@ -1218,12 +1233,234 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 		// is also passed to ExecuteWithRetry so retried attempts keep streaming.
 		stdoutBatcher = NewStdoutBatcher(job.ID, w.client, DefaultStdoutBatcherConfig())
 		defer stdoutBatcher.Close()
-
 		stdoutHandler = stdoutBatcher.StdoutHandler()
-		result = w.executor.ExecuteWithHandlers(execCtx, args, stdoutHandler, progressRouter.Handler())
+	}
+
+	networkOutput := plannedOutput.form == pathutil.OutputTargetProtocolAddress
+
+	// C-129: a push connection either leaves through a worker relay/proxy that
+	// dials the judged address, or — for RTSP UDP — the relay rewrites the
+	// SETUP reply so ffmpeg's RTP/RTCP sockets use the judged IP literal. In
+	// both forms the judged address is the only destination. Whether a dial
+	// established and which address it reached are worker observations, never
+	// inferences from ffmpeg's exit status, progress stream or log text. No
+	// pre-flight probe exists: the relay's dial is the real connection, so a
+	// single-accept receiver keeps its only accept.
+	execArgs := args
+	pushArgs := args
+	pushMode := pushTransportTCP
+	var pushProxy *judgedHTTPProxy
+	var pushLedger *pushLedger
+	if networkOutput && len(plannedOutput.addresses) > 0 {
+		// C-133/C-138: a protocol family or connection kind outside the C-141
+		// table (and RTSP asking for a transport the table does not list) fails
+		// before any connection, with an empty connection list.
+		if kindErr := plannedOutput.pushKindError(args); kindErr != nil {
+			jobFailed = true
+			w.reportInfraFailure(job.ID, 1, kindErr.Error())
+			return
+		}
+		// C-132/C-138: a build that does not honour an explicit UDP transport
+		// for encrypted RTSP must fail the request before any connection. The
+		// check runs before the ledger, the relay and ffmpeg exist, so the
+		// connection list stays empty and the receiver sees no connection. A
+		// build declared to honour the request gets the arguments unchanged
+		// (C-133).
+		if !w.rtspsUDPSupported && plannedOutput.rtspsUDPRequested(args) {
+			jobFailed = true
+			w.reportInfraFailure(job.ID, 1, fmt.Sprintf(
+				"output target %q asks for an encrypted RTSP UDP transport, which this ffmpeg build does not honour",
+				plannedOutput.target))
+			return
+		}
+		pushLedger = newPushLedger()
+		w.rememberPushLedger(job.ID, pushLedger)
+		pushMode = plannedOutput.pushTransport()
+		if pushMode == pushTransportProxy {
+			var proxyErr error
+			pushProxy, proxyErr = startJudgedHTTPProxy(plannedOutput.addresses, plannedOutput.requestHost(), pushLedger)
+			if proxyErr != nil {
+				jobFailed = true
+				w.reportInfraFailure(job.ID, 1, fmt.Sprintf("failed to start push proxy: %v", proxyErr))
+				return
+			}
+			defer pushProxy.Close()
+		}
+	}
+	// C-132/C-134: a supported build executes an explicit rtsps UDP request,
+	// but the SETUP response is inside TLS. The build reports the media send
+	// destinations and results, and only that report can make the derived
+	// rtp/rtcp elements verifiable.
+	rtspsMediaAttempt := networkOutput && len(plannedOutput.addresses) > 0 &&
+		w.rtspsUDPSupported && plannedOutput.rtspsUDPRequested(args)
+
+	// Every attempt launches a fresh ffmpeg process: re-base the ETA baseline
+	// before any of its stderr reaches the parser. Retries report the same
+	// boundary through ExecuteWithRetry.
+	execute := func(attemptCtx context.Context, attemptArgs []string) ExecResult {
+		progressRouter.StartAttempt()
+		if job.StreamingOutput {
+			return w.executor.ExecuteWithHandlers(attemptCtx, attemptArgs, stdoutHandler, progressRouter.Handler())
+		}
+		return w.executor.ExecuteWithStderrHandler(attemptCtx, attemptArgs, progressRouter.Handler())
+	}
+
+	// startPushExecution prepares one ffmpeg process of a push job: its relay,
+	// its RTSPS media report and the environment that routes the process there.
+	// The initial loop and every retry/fallback execution use it, so each
+	// process's control session and media are collected independently (C-134).
+	startPushExecution := func(addr netip.Addr, pushArgsIn []string) (*pushExecution, error) {
+		// Mark the list before opening the channel: opening may itself record
+		// an element (a blocked request proxy does), and that element must not
+		// fall inside the next execution's evidence window.
+		mark := pushLedger.mark()
+		attemptSetup, err := w.openPushAttempt(plannedOutput, pushMode, addr, pushProxy, pushLedger, pushArgsIn)
+		if err != nil {
+			return nil, err
+		}
+		execution := &pushExecution{
+			worker:         w,
+			setup:          attemptSetup,
+			ledger:         pushLedger,
+			plannedOutput:  plannedOutput,
+			pushMode:       pushMode,
+			addr:           addr,
+			mark:           mark,
+			closeAttempt:   attemptSetup.close,
+			collectAttempt: attemptSetup.collect,
+		}
+		if rtspsMediaAttempt {
+			report, err := newRTSPSMediaReport(jobDir)
+			if err != nil {
+				attemptSetup.close()
+				return nil, err
+			}
+			execution.mediaReport = report
+		}
+		options := plannedOutput.ffmpegOutputOptions(args)
+		// A retry hands back the arguments of the execution before it, whose
+		// target is that execution's released relay. The output target is the
+		// last argument either way, so replacing it re-points the retry at its
+		// own live channel instead of a dead port.
+		currentTarget := plannedOutput.target
+		if len(pushArgsIn) > 0 {
+			currentTarget = pushArgsIn[len(pushArgsIn)-1]
+		}
+		replaced, ok := rewriteOutputTargetArg(pushArgsIn, currentTarget, attemptSetup.target, options)
+		if !ok {
+			execution.close()
+			return nil, fmt.Errorf("push target %q is not present in the ffmpeg argument list", plannedOutput.target)
+		}
+		if attemptSetup.rewriteArgs != nil {
+			replaced = attemptSetup.rewriteArgs(replaced)
+		}
+		execution.args = replaced
+		// A push may only use a proxy the request named (C-140), so an
+		// inherited proxy configuration is cleared before every execution of
+		// it; the judged proxy, when this transport uses one, is then set
+		// explicitly.
+		execution.env = clearedPushProxyEnv()
+		// A stale value inherited from the worker's own environment must not
+		// point the build at another job's report.
+		execution.env = append(execution.env, rtspsMediaReportEnv+"=")
+		if execution.mediaReport != nil {
+			execution.env = append(execution.env, execution.mediaReport.env())
+		}
+		if pushProxy != nil {
+			execution.env = append(execution.env, "http_proxy="+pushProxy.URL(), "no_proxy=")
+		}
+		return execution, nil
+	}
+	var lastPushAddr netip.Addr
+	var havePushAddr bool
+	anyPushAddressUsable := false
+	// deliveredMark remembers the ledger position of the first execution that
+	// delivered media. A later execution must not run after it (C-137).
+	deliveredMark := -1
+	// A skipped attempt never ran ffmpeg: the address needed a destination
+	// outside the judged set. Retrying would not change that, so the retry
+	// path stays off for it.
+	lastPushSkipped := false
+	if networkOutput && len(plannedOutput.addresses) > 0 {
+		for attempt, addr := range plannedOutput.addresses {
+			execution, setupErr := startPushExecution(addr, pushArgs)
+			if setupErr != nil {
+				jobFailed = true
+				w.reportInfraFailure(job.ID, 1, setupErr.Error())
+				return
+			}
+			attemptMark := execution.mark
+			attemptSetup := execution.setup
+			attemptClose := execution.closeAttempt
+			defer attemptClose()
+			log.Printf("Job %s: push attempt %d uses judged address %s", job.ID, attempt+1, addr)
+			if attemptSetup.skipExecution {
+				// The address needs a destination outside the judged set, so
+				// no execution runs for it. The recorded blocked element is
+				// what makes it unusable (C-140, C-137).
+				result = ExecResult{Error: fmt.Errorf("push target %s needs a connection outside the judged address set", plannedOutput.target), ExitCode: 1}
+			} else {
+				result = execute(WithExecEnv(execCtx, execution.env), execution.args)
+			}
+			execArgs = execution.args
+			lastPushAddr, havePushAddr = addr, true
+			lastPushSkipped = attemptSetup.skipExecution
+			digest, evidenceErr := execution.finish(result)
+			if evidenceErr != nil {
+				jobFailed = true
+				w.reportFailureWithType(job.ID, result.ExitCode, evidenceErr.Error(),
+					string(protocol.FailureFFmpegError), result.Stderr, batcher.FlushAndWait)
+				return
+			}
+			if digest.Sent {
+				deliveredMark = attemptMark
+			}
+			// The address decision reads this attempt's own elements, not a
+			// second aggregation of relay counters (C-135): a session that
+			// connected or a datagram flow that was sent makes the address
+			// usable, and an element that needed a destination outside the
+			// judged set makes it unusable.
+			attempted := digest.Recorded
+			addressUsable := attempted && pushLedger.usableSince(attemptMark)
+			addressUnusable := attempted && !addressUsable
+			if addressUsable {
+				anyPushAddressUsable = true
+			}
+			if digest.Failed && digest.Sent && result.Error == nil && result.ExitCode == 0 {
+				// Media left the host and a later send failed locally, yet the
+				// process exited 0: the product may be truncated. C-137 gives
+				// no retry after delivery and C-138 makes this FFMPEG_ERROR.
+				jobFailed = true
+				w.reportFailureWithType(job.ID, result.ExitCode,
+					fmt.Sprintf("push target %s: media was delivered and then failed locally", plannedOutput.target),
+					string(protocol.FailureFFmpegError), result.Stderr, batcher.FlushAndWait)
+				return
+			}
+			if digest.Failed && !digest.Sent && result.Error == nil && result.ExitCode == 0 {
+				// Every datagram failed locally without any delivery. The
+				// address is unusable; with no other address left the job must
+				// not complete on an exit code alone (C-137, C-138).
+				jobFailed = true
+				w.reportFailureWithType(job.ID, result.ExitCode,
+					fmt.Sprintf("push target %s: all media sends failed locally", plannedOutput.target),
+					string(protocol.FailureFFmpegError), result.Stderr, batcher.FlushAndWait)
+				return
+			}
+			// Release the attempt's listener before a fallback starts: a relay
+			// left open could otherwise forward queued bytes to the first
+			// address while the next attempt sends the same media again.
+			attemptClose()
+			if attempt+1 >= len(plannedOutput.addresses) || jobCtx.Err() != nil || result.IsTimeout {
+				break
+			}
+			if pushMode == pushTransportDirect || attemptSetup.collect == nil || !addressUnusable {
+				break
+			}
+			log.Printf("Job %s: judged address %s was unreachable; trying %s",
+				job.ID, addr, plannedOutput.addresses[attempt+1])
+		}
 	} else {
-		// Normal mode: stdout goes to file
-		result = w.executor.ExecuteWithStderrHandler(execCtx, args, progressRouter.Handler())
+		result = execute(execCtx, execArgs)
 	}
 
 	// Check for context cancellation
@@ -1239,11 +1476,6 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 		jobFailed = true
 		return
 	}
-
-	// A protocol address target does not produce a local file, so the file
-	// existence/size validation and the empty-output heuristics below do not
-	// apply to it (C-125 / C-129).
-	networkOutput := plannedOutput.form == pathutil.OutputTargetProtocolAddress
 
 	// Validate output file for non-streaming jobs: FFmpeg may exit 0 but
 	// produce a 0-byte output (e.g., VAAPI hw encoder falls back to a64multi
@@ -1286,6 +1518,21 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 		}
 	}
 
+	// AC-61: a push whose every judged address turned out unusable is an
+	// FFMPEG_ERROR. The verdict comes from the connection list — the record of
+	// what the worker actually attempted (C-135) — not from an exit code or
+	// progress echo, and not from a second aggregation of relay counters.
+	pushAllUnreachable := networkOutput && len(plannedOutput.addresses) > 0 &&
+		result.Error != nil && pushLedger != nil && pushLedger.attempted() && !anyPushAddressUsable
+	if pushAllUnreachable {
+		jobFailed = true
+		errMsg := fmt.Sprintf("push target %s: all judged addresses failed before the connection was established",
+			plannedOutput.target)
+		w.reportFailureWithType(job.ID, result.ExitCode, errMsg,
+			string(protocol.FailureFFmpegError), result.Stderr, batcher.FlushAndWait)
+		return
+	}
+
 	// Handle execution result
 	if result.Error != nil {
 		log.Printf("Job %s failed: %v", job.ID, result.Error)
@@ -1310,11 +1557,91 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 			log.Printf("%s", notification)
 			progressRouter.Handler()(notification + "\n")
 
+			// C-137: once media left the host, no further execution may run —
+			// neither a retry nor an encoder fallback — because it would
+			// deliver the same product a second time. The interrupted attempt
+			// is an FFMPEG_ERROR, not a completed push.
+			if deliveredMark >= 0 {
+				jobFailed = true
+				w.reportFailureWithType(job.ID, result.ExitCode,
+					fmt.Sprintf("push target %s: media was already delivered; refusing to retry and deliver it twice",
+						plannedOutput.target),
+					string(protocol.FailureFFmpegError), result.Stderr, batcher.FlushAndWait)
+				return
+			}
+
 			// Use RetryExecutor for multi-stage retry. It validates and clears
 			// the same path the retry attempts write to — the staged path —
 			// so on success the publish step below moves the final artifacts
 			// into place exactly once.
-			retryResult := w.retryExecutor.ExecuteWithRetry(execCtx, args, executionOutputPath, networkOutput, stdoutHandler, progressRouter.Handler(), progressRouter.StartAttempt)
+			// The last attempt's listeners are released once its address
+			// decision is made, so its arguments point at a closed loopback
+			// endpoint. Every retry execution opens its own channel through the
+			// Begin hook below; the arguments handed to the executor are the
+			// previous execution's, and that hook rewrites their target.
+			retryArgs := execArgs
+			// Every retry execution prepares its own channel and evidence. A
+			// retry reuses the judgments of the address the initial attempt
+			// used, so the reported target stays the judged one (C-134).
+			var retryHooks *executionHooks
+			var retryExecution *pushExecution
+			var retryEvidenceErr error
+			if networkOutput && havePushAddr && !lastPushSkipped && pushMode != pushTransportDirect {
+				retryHooks = &executionHooks{
+					Begin: func(stage string, attempt int, in []string) ([]string, []string, error) {
+						execution, err := startPushExecution(lastPushAddr, in)
+						if err != nil {
+							log.Printf("Job %s: retry stage %s could not open its push channel: %v", job.ID, stage, err)
+							return nil, nil, err
+						}
+						retryExecution = execution
+						return execution.args, execution.env, nil
+					},
+					End: func(execResult ExecResult) (bool, string) {
+						if retryExecution == nil {
+							return false, ""
+						}
+						digest, err := retryExecution.finish(execResult)
+						retryExecution.close()
+						retryExecution = nil
+						if err != nil {
+							retryEvidenceErr = err
+							return true, err.Error()
+						}
+						if digest.Sent && (execResult.Error != nil || execResult.ExitCode != 0 || execResult.IsTimeout) {
+							// This execution delivered media and then failed.
+							// A further execution would deliver the same
+							// product again (C-137). A successful execution
+							// needs no veto: the retry loop ends on success.
+							return true, "media was already delivered to the judged address"
+						}
+						return false, ""
+					},
+				}
+			}
+			retryResult := w.retryExecutor.executeWithRetryHooks(execCtx, retryArgs, executionOutputPath, networkOutput, stdoutHandler, progressRouter.Handler(), progressRouter.StartAttempt, retryHooks)
+			if retryResult.BeginError != nil {
+				jobFailed = true
+				w.reportInfraFailure(job.ID, 1, retryResult.BeginError.Error())
+				return
+			}
+			if retryEvidenceErr != nil {
+				jobFailed = true
+				w.reportFailureWithType(job.ID, retryResult.FinalResult.ExitCode, retryEvidenceErr.Error(),
+					string(protocol.FailureFFmpegError), retryResult.FinalResult.Stderr, batcher.FlushAndWait)
+				return
+			}
+			if retryResult.StoppedByEvidence != "" {
+				// The retry was vetoed after media had been delivered. No
+				// retry ran; the interrupted attempt is an FFMPEG_ERROR, not a
+				// completed push (C-137, C-138).
+				jobFailed = true
+				w.reportFailureWithType(job.ID, retryResult.FinalResult.ExitCode,
+					fmt.Sprintf("push target %s: %s; refusing to deliver the same media twice",
+						plannedOutput.target, retryResult.StoppedByEvidence),
+					string(protocol.FailureFFmpegError), retryResult.FinalResult.Stderr, batcher.FlushAndWait)
+				return
+			}
 
 			if retryResult.Success {
 				// Retry succeeded — use the final result
@@ -1443,7 +1770,7 @@ uploadOutput:
 	progressRouter.SendFinal()
 
 	// Report success
-	if err := w.client.UpdateJob(job.ID, protocol.JobStatusCompleted, result.ExitCode, "", cached); err != nil {
+	if err := w.client.UpdateJobWithFailure(job.ID, protocol.JobStatusCompleted, result.ExitCode, "", cached, "", "", w.takePushList(job.ID)...); err != nil {
 		logTerminalReportError(job.ID, "report completed", err)
 	} else {
 		log.Printf("Job %s completed successfully", job.ID)
@@ -1455,7 +1782,7 @@ uploadOutput:
 func (w *Worker) reportJobCancelled(jobID string) {
 	log.Printf("Job %s was cancelled", jobID)
 	// Use -1 for cancelled jobs as the exit code may not be meaningful.
-	if err := w.client.UpdateJob(jobID, protocol.JobStatusCancelled, -1, "Job cancelled", false); err != nil {
+	if err := w.client.UpdateJobWithFailure(jobID, protocol.JobStatusCancelled, -1, "Job cancelled", false, "", "", w.takePushList(jobID)...); err != nil {
 		logTerminalReportError(jobID, "report cancelled", err)
 	}
 }
@@ -1492,7 +1819,7 @@ func (w *Worker) reportFailure(jobID string, exitCode int, errMsg string, cached
 		}
 	}
 	failureType, failureDetails := ClassifyFailure(exitCode, errMsg, errMsg, false, false)
-	if err := w.client.UpdateJobWithFailure(jobID, protocol.JobStatusFailed, exitCode, failureDetails, cached, string(failureType), failureDetails); err != nil {
+	if err := w.client.UpdateJobWithFailure(jobID, protocol.JobStatusFailed, exitCode, failureDetails, cached, string(failureType), failureDetails, w.takePushList(jobID)...); err != nil {
 		logTerminalReportError(jobID, "report failure", err)
 	}
 }
@@ -1516,7 +1843,7 @@ func (w *Worker) reportJobTimeout(jobID string, result ExecResult, flush ...func
 		errMsg = result.Error.Error()
 	}
 	failureType, details := ClassifyFailure(result.ExitCode, result.Stderr, errMsg, true, false)
-	if err := w.client.UpdateJobWithFailure(jobID, protocol.JobStatusTimeout, result.ExitCode, errMsg, false, string(failureType), details); err != nil {
+	if err := w.client.UpdateJobWithFailure(jobID, protocol.JobStatusTimeout, result.ExitCode, errMsg, false, string(failureType), details, w.takePushList(jobID)...); err != nil {
 		logTerminalReportError(jobID, "report timeout", err)
 	}
 }
@@ -1527,7 +1854,7 @@ func (w *Worker) reportJobTimeout(jobID string, result ExecResult, flush ...func
 // it as INPUT_UNREACHABLE etc., so it uses the dedicated INFRA bucket —
 // FFMPEG_ERROR is reserved for actual ffmpeg execution failures.
 func (w *Worker) reportInfraFailure(jobID string, exitCode int, errMsg string) {
-	if err := w.client.UpdateJobWithFailure(jobID, protocol.JobStatusFailed, exitCode, errMsg, false, string(protocol.FailureInfra), errMsg); err != nil {
+	if err := w.client.UpdateJobWithFailure(jobID, protocol.JobStatusFailed, exitCode, errMsg, false, string(protocol.FailureInfra), errMsg, w.takePushList(jobID)...); err != nil {
 		logTerminalReportError(jobID, "report failure", err)
 	}
 }
@@ -1567,7 +1894,7 @@ func (w *Worker) reportFailureWithType(jobID string, exitCode int, errMsg, failu
 			f()
 		}
 	}
-	if err := w.client.UpdateJobWithFailure(jobID, protocol.JobStatusFailed, exitCode, errMsg, false, failureType, failureDetails); err != nil {
+	if err := w.client.UpdateJobWithFailure(jobID, protocol.JobStatusFailed, exitCode, errMsg, false, failureType, failureDetails, w.takePushList(jobID)...); err != nil {
 		logTerminalReportError(jobID, "report failure", err)
 	}
 }

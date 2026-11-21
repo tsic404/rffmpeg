@@ -66,6 +66,7 @@ func main() {
 		HeartbeatInterval:           cfg.HeartbeatInterval.ToDuration(),
 		PollInterval:                cfg.PollInterval.ToDuration(),
 		StreamingCancelPollInterval: cfg.StreamingCancelPollInterval.ToDuration(),
+		RTSPSUDPSupported:           cfg.RTSPSUDPSupported,
 		CacheConfig: worker.CacheConfig{
 			Enabled:          cfg.CacheEnabled,
 			Dir:              cfg.CacheDir,

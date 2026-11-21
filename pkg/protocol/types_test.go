@@ -302,3 +302,81 @@ func TestRffmpegMeta_HeterogeneousSerializesSparseOverrides(t *testing.T) {
 		t.Errorf("worker_encoder_overrides[\"worker-2\"] = %v, want a 1-element list", overrides["worker-2"])
 	}
 }
+
+// TestJobStatusResponsePushConnectionsArrayOnTheWire pins the C-134/C-138
+// distinction between an empty list and an absent key: a protocol-address job
+// must carry `"push_connections": []` even before any connection, while file,
+// pass-through and streaming jobs must not carry the key at all.
+func TestJobStatusResponsePushConnectionsArrayOnTheWire(t *testing.T) {
+	decodeJob := func(t *testing.T, info JobInfo) map[string]json.RawMessage {
+		t.Helper()
+		raw, err := json.Marshal(JobStatusResponse{Job: info})
+		if err != nil {
+			t.Fatalf("marshal JobStatusResponse: %v", err)
+		}
+		var body map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatalf("decode JobStatusResponse: %v", err)
+		}
+		var job map[string]json.RawMessage
+		if err := json.Unmarshal(body["job"], &job); err != nil {
+			t.Fatalf("decode job: %v", err)
+		}
+		return job
+	}
+
+	t.Run("protocol_target_empty", func(t *testing.T) {
+		job := decodeJob(t, JobInfo{OutputFilename: "rtmp://stream.example.test/live"})
+		raw, ok := job["push_connections"]
+		if !ok {
+			t.Fatalf("protocol-address job has no push_connections key: %v", job)
+		}
+		if string(raw) != "[]" {
+			t.Fatalf("push_connections = %s, want []", raw)
+		}
+	})
+
+	t.Run("protocol_target_populated", func(t *testing.T) {
+		job := decodeJob(t, JobInfo{
+			OutputFilename: "rtmp://stream.example.test/live",
+			PushConnections: []PushConnection{{
+				Family: "rtmp", Purpose: "session", Target: "192.0.2.10:1935",
+				Origin: "request", Result: "connected",
+			}},
+		})
+		var elements []PushConnection
+		if err := json.Unmarshal(job["push_connections"], &elements); err != nil {
+			t.Fatalf("decode push_connections: %v", err)
+		}
+		if len(elements) != 1 || elements[0].Target != "192.0.2.10:1935" {
+			t.Fatalf("push_connections = %+v, want the recorded element", elements)
+		}
+	})
+
+	t.Run("file_target_has_no_key", func(t *testing.T) {
+		job := decodeJob(t, JobInfo{OutputFilename: "out.mp4"})
+		if raw, ok := job["push_connections"]; ok {
+			t.Fatalf("file target carries push_connections: %s", raw)
+		}
+	})
+
+	t.Run("pass_through_has_no_key", func(t *testing.T) {
+		job := decodeJob(t, JobInfo{
+			OutputFilename: "rtmp://stream.example.test/live",
+			DirectPaths:    []string{"/data/out.mp4"},
+		})
+		if raw, ok := job["push_connections"]; ok {
+			t.Fatalf("pass-through target carries push_connections: %s", raw)
+		}
+	})
+
+	t.Run("streaming_has_no_key", func(t *testing.T) {
+		job := decodeJob(t, JobInfo{
+			OutputFilename:  "rtmp://stream.example.test/live",
+			StreamingOutput: true,
+		})
+		if raw, ok := job["push_connections"]; ok {
+			t.Fatalf("streaming target carries push_connections: %s", raw)
+		}
+	})
+}

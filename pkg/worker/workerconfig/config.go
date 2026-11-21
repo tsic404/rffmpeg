@@ -47,6 +47,7 @@ const (
 	envRetryExponentialBackoff = "RFFMPEG_RETRY_EXPONENTIAL_BACKOFF"
 	envRetryMaxInterval        = "RFFMPEG_RETRY_MAX_INTERVAL"
 	envRetrySoftwareFallback   = "RFFMPEG_RETRY_ENABLE_SOFTWARE_FALLBACK"
+	envRTSPSUDPSupported       = "RFFMPEG_RTSPS_UDP_SUPPORTED"
 )
 
 // defaultIdleTimeout is the stall safety net applied to every ffmpeg run: the
@@ -155,6 +156,13 @@ type Config struct {
 	// comma-separated root list the server is given. Empty declares nothing, and
 	// the pass-through mode then has no legal path at all.
 	SharedFSRoots string `json:"shared_fs_roots" yaml:"shared_fs_roots"`
+	// RTSPSUDPSupported declares that the configured ffmpeg honours an
+	// explicit UDP transport for encrypted RTSP. Stock ffmpeg pins rtsps to
+	// interleaved TCP, so the default false makes such a request fail as
+	// INFRA before any connection (C-132, C-133, C-138). Set it only for a
+	// build that actually executes the requested UDP transport and writes the
+	// per-send media report RFFMPEG_RTSPS_MEDIA_REPORT names (C-134, C-139).
+	RTSPSUDPSupported bool `json:"rtsps_udp_supported" yaml:"rtsps_udp_supported"`
 
 	// setKeys records which environment variables LoadFromEnv observed as an
 	// explicit override. Merge consults only this map — never os.Getenv — so
@@ -508,6 +516,14 @@ func LoadFromEnv() *Config {
 		}
 	}
 
+	// Encrypted RTSP UDP transport build capability
+	if v := os.Getenv(envRTSPSUDPSupported); v != "" {
+		if parsed, ok := ParseBool(v); ok {
+			config.RTSPSUDPSupported = parsed
+			config.setKeys[envRTSPSUDPSupported] = true
+		}
+	}
+
 	return config
 }
 
@@ -649,6 +665,10 @@ func MergeAndReport(fileConfig, envConfig *Config) (*Config, []string) {
 		if envConfig.setKeys[envRetrySoftwareFallback] && envConfig.RetryEnableSoftwareFallback != result.RetryEnableSoftwareFallback {
 			result.RetryEnableSoftwareFallback = envConfig.RetryEnableSoftwareFallback
 			applied = append(applied, envRetrySoftwareFallback)
+		}
+		if envConfig.setKeys[envRTSPSUDPSupported] && envConfig.RTSPSUDPSupported != result.RTSPSUDPSupported {
+			result.RTSPSUDPSupported = envConfig.RTSPSUDPSupported
+			applied = append(applied, envRTSPSUDPSupported)
 		}
 	}
 

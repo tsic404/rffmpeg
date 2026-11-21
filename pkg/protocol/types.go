@@ -2,8 +2,10 @@ package protocol
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"time"
 
+	"github.com/tsic404/rffmpeg/pkg/pathutil"
 	"github.com/tsic404/rffmpeg/pkg/worker/gpu"
 )
 
@@ -72,10 +74,62 @@ type JobInfo struct {
 	FinishedAt      *time.Time `json:"finished_at,omitempty"`
 	ProgressPercent float64    `json:"progress_percent,omitempty"` // Current progress 0-100
 	EtaSeconds      int        `json:"eta_seconds,omitempty"`      // Estimated time remaining in seconds
+	// PushConnections records each connection attempt and datagram flow of a
+	// protocol-address output job. File and pass-through targets omit the key.
+	PushConnections []PushConnection `json:"push_connections,omitempty"`
+}
+
+// PushConnection is one connection attempt or one datagram flow of a push
+// job. Family and Purpose only take the defined push connection combinations;
+// Target is address:port with IPv6 addresses bracketed.
+type PushConnection struct {
+	Family  string `json:"family"`
+	Purpose string `json:"purpose"`
+	Target  string `json:"target"`
+	Origin  string `json:"origin"`
+	Result  string `json:"result"`
 }
 
 type JobStatusResponse struct {
 	Job JobInfo `json:"job"`
+}
+
+// MarshalJSON keeps the C-134 distinction between an absent key and an empty
+// array visible on the wire. A protocol-address job always carries
+// `push_connections`; file, pass-through and streaming jobs never do. The
+// zero-length slice would otherwise be dropped by `omitempty`, making a
+// connection-free push indistinguishable from a target that has no list at all.
+func (r JobStatusResponse) MarshalJSON() ([]byte, error) {
+	if !r.Job.isProtocolAddressTarget() {
+		type plain JobStatusResponse
+		return json.Marshal(plain(r))
+	}
+	job := r.Job
+	if job.PushConnections == nil {
+		job.PushConnections = []PushConnection{}
+	}
+	return json.Marshal(struct {
+		Job jobWithPushList `json:"job"`
+	}{Job: jobWithPushList{JobInfo: job, PushConnections: job.PushConnections}})
+}
+
+// jobWithPushList shadows JobInfo.PushConnections with a non-omitempty field,
+// so a protocol-address job serializes an empty array rather than dropping it.
+type jobWithPushList struct {
+	JobInfo
+	PushConnections []PushConnection `json:"push_connections"`
+}
+
+// isProtocolAddressTarget reports whether the job's output is a protocol
+// address target. Pass-through jobs are represented by direct paths, and
+// streaming jobs write to the websocket rather than to a target, so neither
+// carries the connection list (C-134).
+func (j JobInfo) isProtocolAddressTarget() bool {
+	if j.StreamingOutput || len(j.DirectPaths) > 0 {
+		return false
+	}
+	form, err := pathutil.ClassifyOutputTarget(j.OutputFilename, false, nil)
+	return err == nil && form == pathutil.OutputTargetProtocolAddress
 }
 
 // JobListResponse is the response for listing jobs (GET /api/v1/jobs).
@@ -265,6 +319,10 @@ type JobUpdateRequest struct {
 	FailureType    string    `json:"failure_type,omitempty"`    // Machine-readable failure category
 	FailureDetails string    `json:"failure_details,omitempty"` // Human-readable failure details
 	WorkerID       string    `json:"worker_id,omitempty"`       // Reporting worker; terminal updates are rejected unless this still owns the job
+	// PushConnections is the full connection list of a push job, sent with the
+	// terminal update. Omitted by reports that carry no list, so the stored
+	// value survives a non-terminal or list-less report.
+	PushConnections []PushConnection `json:"push_connections,omitempty"`
 }
 
 type JobUpdateResponse struct {
