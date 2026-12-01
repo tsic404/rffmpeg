@@ -386,6 +386,7 @@ Usage of ./bin/rffmpeg-worker:
   "input_auth_header": "",
   "temp_dir": "",
   "ffmpeg_path": "ffmpeg",
+  "rtsps_udp_supported": false,
   "timeout": "2h",
   "heartbeat_interval": "30s",
   "poll_interval": "1s",
@@ -410,6 +411,17 @@ Usage of ./bin/rffmpeg-worker:
   "retry_enable_software_fallback": true
 }
 ```
+
+**加密 RTSP 的 UDP 构建能力（`rtsps_udp_supported` / `RFFMPEG_RTSPS_UDP_SUPPORTED`）**：默认 `false`，表示部署的 ffmpeg 不按请求执行加密 RTSP 的 UDP 传输——上游 ffmpeg 的 `rtsps` 协议把可用传输固定为 TCP，显式请求 `-rtsp_transport udp` 或 `udp_multicast`（含与其他方式组合的写法）的推流作业会在发起任何连接之前以 `INFRA` 失败，`push_connections` 为空、接收端零连接。只有换成确实按请求发送 UDP 媒体数据的构建时才设为 `true`；此时 worker 不增加也不改写传输参数，按请求原样交给 ffmpeg。未指定传输方式的请求不受该开关影响，仍按 ffmpeg 默认。
+
+该构建还必须为每个显式 UDP 的 `rtsps` 作业写媒体发送证据：worker 在每次尝试前设置 `RFFMPEG_RTSPS_MEDIA_REPORT=<作业私有文件>`，构建在 SETUP 应答给出实际目的地址后逐次发送，并向该文件追加 JSON Lines：
+
+```json
+{"family":"rtp","target":"192.0.2.10:5004","result":"sent"}
+{"family":"rtcp","target":"192.0.2.10:5005","result":"failed"}
+```
+
+`target` 是实际目的 `地址:端口`，`family` 取 `rtp` / `rtcp`，`result` 取 `sent` / `failed`（本机发送失败）。worker 把这些记录写成 `derived` / `origin=server` 的数据报流，并据 `sent` / `failed` 判定可换址与已发送后不重投（C-134、C-137、C-138、C-139）。支持的构建若成功完成推流却没有写任何媒体记录，作业以 `FFMPEG_ERROR` 失败，而不是返回不完整清单。
 
 **`RFFMPEG_SERVER_URL` 优先于配置文件 `server_url`**：完整覆盖顺序为 `-server-url` > `RFFMPEG_SERVER_URL` > 配置文件 `server_url` > 默认 `http://localhost:8080`；环境变量为空串时等同未设置，不参与覆盖。因此从 shell、CI 或 systemd 继承到 `RFFMPEG_SERVER_URL` 时，本文件里的 `server_url` 会被静默压掉：同机多实例（各自独立端口 + 独立配置文件）会全部连向该变量指向的 Server，表现为注册/心跳/上传 401（`unauthorized: Invalid token`）或连接被拒，或目标 Server 上任务一直 pending、CLI 收到 503 `worker_unavailable`。启动日志打印的是合并后的生效 URL——注册成功时为 `Worker <id> started, polling <url>`，失败时 `Failed to register worker: ... Post "<url>/api/v1/workers/register"` 也带该 URL，可据此确认实例实际连向哪个 Server。
 

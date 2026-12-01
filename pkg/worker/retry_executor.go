@@ -157,6 +157,16 @@ type RetryResult struct {
 
 	// FinalEncoder is the encoder used in the final attempt.
 	FinalEncoder string `json:"final_encoder,omitempty"`
+
+	// StoppedByEvidence is set when the caller's per-execution evidence vetoed
+	// further executions (media was already delivered). No retry ran after the
+	// veto, and the job must fail rather than report the interrupted attempt.
+	StoppedByEvidence string `json:"stopped_by_evidence,omitempty"`
+
+	// BeginError is set when the caller could not prepare an execution's
+	// channel. No ffmpeg process ran for that execution, so the caller must
+	// classify the failure itself instead of reading the last result.
+	BeginError error `json:"-"`
 }
 
 // Executor runs ffmpeg commands. It is extracted as an interface so the
@@ -165,6 +175,24 @@ type RetryResult struct {
 type executorI interface {
 	Execute(ctx context.Context, args []string) ExecResult
 	ExecuteWithHandlers(ctx context.Context, args []string, stdoutHandler StdoutHandler, stderrHandler StderrHandler) ExecResult
+}
+
+// executionHooks carries the caller's per-execution callbacks into
+// ExecuteWithRetry. Every ffmpeg process the retry executor launches — the
+// staged retries and the final software fallback alike — gets its own
+// Begin/End pair, so a push attempt's connection list records each execution
+// instead of only the first one (C-134). End returns stop=true when the
+// caller forbids launching any further execution: media was already
+// delivered, and a retry would deliver the same product a second time
+// (C-137).
+type executionHooks struct {
+	// Begin starts one execution's evidence and may replace its arguments and
+	// environment. A non-nil error means the execution cannot run: its channel
+	// could not be prepared, so the caller must fail the job rather than let
+	// ffmpeg fall back to the request target.
+	Begin func(stage string, attempt int, args []string) ([]string, []string, error)
+	// End finalizes the execution's evidence.
+	End func(result ExecResult) (stop bool, reason string)
 }
 
 // RetryExecutor wraps an Executor with automatic retry and fallback logic.
@@ -247,12 +275,27 @@ func (e *RetryExecutor) extractEncoder(args []string) string {
 // ffmpeg, so callers can re-base state that is scoped to one ffmpeg process
 // (the progress parser's ETA baseline and speed EWMA).
 func (e *RetryExecutor) ExecuteWithRetry(ctx context.Context, args []string, outputPath string, networkOutput bool, stdoutHandler StdoutHandler, stderrHandler StderrHandler, onAttemptStart func()) *RetryResult {
+	return e.executeWithRetryHooks(ctx, args, outputPath, networkOutput, stdoutHandler, stderrHandler, onAttemptStart, nil)
+}
+
+// executeWithRetryHooks is ExecuteWithRetry with the caller's per-execution
+// evidence hooks. A push attempt uses it so every retry and the final software
+// fallback record their own control session and media flows (C-134), and so a
+// retry cannot re-deliver media that has already been sent (C-137).
+func (e *RetryExecutor) executeWithRetryHooks(ctx context.Context, args []string, outputPath string, networkOutput bool, stdoutHandler StdoutHandler, stderrHandler StderrHandler, onAttemptStart func(), hooks *executionHooks) *RetryResult {
 	result := &RetryResult{
 		AuditTrail:    make([]RetryAuditEntry, 0),
 		FinalStage:    RetryStageInitial,
 		TotalAttempts: 0,
 		Success:       false,
 	}
+	// stoppedByEvidence records a retry the caller vetoed because media had
+	// already been delivered; the result carries it so the caller can fail the
+	// job as FFMPEG_ERROR instead of reporting a retry that never ran.
+	var stoppedByEvidence string
+	// beginError records a channel the caller could not prepare. The execution
+	// it belonged to never ran.
+	var beginError error
 
 	// Track the original encoder
 	originalEncoder := e.extractEncoder(args)
@@ -288,19 +331,42 @@ func (e *RetryExecutor) ExecuteWithRetry(ctx context.Context, args []string, out
 		if onAttemptStart != nil {
 			onAttemptStart()
 		}
+		attemptArgs := currentArgs
+		attemptCtx := ctx
+		if hooks != nil && hooks.Begin != nil {
+			replacedArgs, env, err := hooks.Begin(stage.String(), attempt, attemptArgs)
+			if err != nil {
+				beginError = err
+				result.FinalStage = stage
+				break
+			}
+			attemptArgs = replacedArgs
+			// The caller's environment describes this execution's channel, so
+			// it replaces (not extends) the job-wide retry environment.
+			attemptCtx = WithExecEnv(ctx, env)
+		}
 
 		clearStaleOutput(outputPath, networkOutput)
 
 		// Execute
 		var execResult ExecResult
 		if stderrHandler != nil {
-			execResult = e.executor.ExecuteWithHandlers(ctx, currentArgs, stdoutHandler, stderrHandler)
+			execResult = e.executor.ExecuteWithHandlers(attemptCtx, attemptArgs, stdoutHandler, stderrHandler)
 		} else if stdoutHandler != nil {
-			execResult = e.executor.ExecuteWithHandlers(ctx, currentArgs, stdoutHandler, nil)
+			execResult = e.executor.ExecuteWithHandlers(attemptCtx, attemptArgs, stdoutHandler, nil)
 		} else {
-			execResult = e.executor.Execute(ctx, currentArgs)
+			execResult = e.executor.Execute(attemptCtx, attemptArgs)
 		}
 		result.TotalAttempts = attempt
+		if hooks != nil && hooks.End != nil {
+			if stop, reason := hooks.End(execResult); stop {
+				stoppedByEvidence = reason
+				log.Printf("Stopping retries: %s", reason)
+				result.FinalResult = execResult
+				result.FinalStage = stage
+				break
+			}
+		}
 
 		// Intercept and analyze — also detect silent hardware→software fallback
 		intercepted := e.interceptor.InterceptWithEncoder(ctx, execResult, currentEncoder)
@@ -421,6 +487,15 @@ func (e *RetryExecutor) ExecuteWithRetry(ctx context.Context, args []string, out
 		}
 	}
 
+	if stoppedByEvidence != "" {
+		result.StoppedByEvidence = stoppedByEvidence
+		return result
+	}
+	if beginError != nil {
+		result.BeginError = beginError
+		return result
+	}
+
 	// All retries exhausted
 	result.FinalStage = RetryStageExhausted
 	result.FinalEncoder = currentEncoder
@@ -439,17 +514,37 @@ func (e *RetryExecutor) ExecuteWithRetry(ctx context.Context, args []string, out
 			if onAttemptStart != nil {
 				onAttemptStart()
 			}
+			fallbackExecArgs := fallbackArgs
+			fallbackCtx := ctx
+			if hooks != nil && hooks.Begin != nil {
+				replacedArgs, env, err := hooks.Begin(RetryStageSoftwareFallback.String(), result.TotalAttempts+1, fallbackArgs)
+				if err != nil {
+					result.BeginError = err
+					result.FinalStage = RetryStageSoftwareFallback
+					return result
+				}
+				fallbackExecArgs = replacedArgs
+				fallbackCtx = WithExecEnv(ctx, env)
+			}
 			clearStaleOutput(outputPath, networkOutput)
 			var execResult ExecResult
 			if stderrHandler != nil {
-				execResult = e.executor.ExecuteWithHandlers(ctx, fallbackArgs, stdoutHandler, stderrHandler)
+				execResult = e.executor.ExecuteWithHandlers(fallbackCtx, fallbackExecArgs, stdoutHandler, stderrHandler)
 			} else if stdoutHandler != nil {
-				execResult = e.executor.ExecuteWithHandlers(ctx, fallbackArgs, stdoutHandler, nil)
+				execResult = e.executor.ExecuteWithHandlers(fallbackCtx, fallbackExecArgs, stdoutHandler, nil)
 			} else {
-				execResult = e.executor.Execute(ctx, fallbackArgs)
+				execResult = e.executor.Execute(fallbackCtx, fallbackExecArgs)
 			}
 			result.TotalAttempts++
 			result.UsedSoftwareEncoder = true
+			if hooks != nil && hooks.End != nil {
+				if stop, reason := hooks.End(execResult); stop {
+					result.StoppedByEvidence = reason
+					result.FinalResult = execResult
+					result.FinalStage = RetryStageSoftwareFallback
+					return result
+				}
+			}
 
 			currentEncoder = e.extractEncoder(fallbackArgs)
 			result.FinalEncoder = currentEncoder

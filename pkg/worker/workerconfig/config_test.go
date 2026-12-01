@@ -508,6 +508,44 @@ func TestLoadFromEnv_AutoDetectSymmetric(t *testing.T) {
 	}
 }
 
+// TestRTSPSUDPSupported keeps the encrypted-RTSP UDP capability fail-closed by
+// default: only an explicit, recognized value may declare a build that honours
+// the request.
+func TestRTSPSUDPSupported(t *testing.T) {
+	if DefaultConfig().RTSPSUDPSupported {
+		t.Error("RTSPSUDPSupported must default to false: a stock ffmpeg cannot honour rtsps UDP")
+	}
+
+	t.Run("env enables the capability", func(t *testing.T) {
+		t.Setenv(envRTSPSUDPSupported, "true")
+		if !LoadFromEnv().RTSPSUDPSupported {
+			t.Error("RTSPSUDPSupported = false, want true from the environment")
+		}
+	})
+
+	t.Run("env overrides a file value", func(t *testing.T) {
+		t.Setenv(envRTSPSUDPSupported, "false")
+		merged, applied := MergeAndReport(&Config{RTSPSUDPSupported: true}, LoadFromEnv())
+		if merged.RTSPSUDPSupported {
+			t.Error("RTSPSUDPSupported = true, want the environment's false")
+		}
+		if !slices.Contains(applied, envRTSPSUDPSupported) {
+			t.Errorf("applied = %v, want it to contain %q", applied, envRTSPSUDPSupported)
+		}
+	})
+
+	t.Run("invalid value keeps the file value", func(t *testing.T) {
+		t.Setenv(envRTSPSUDPSupported, "banana")
+		merged, applied := MergeAndReport(&Config{RTSPSUDPSupported: true}, LoadFromEnv())
+		if !merged.RTSPSUDPSupported {
+			t.Error("RTSPSUDPSupported = false, want the file value true")
+		}
+		if slices.Contains(applied, envRTSPSUDPSupported) {
+			t.Errorf("applied = %v, want no entry for an unusable value", applied)
+		}
+	})
+}
+
 func TestLoadFromEnv_BoolSymmetric(t *testing.T) {
 	// the three legacy boolean env vars now follow the same
 	// symmetric ParseBool contract as the auto-detect flags — only a
