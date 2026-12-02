@@ -1423,6 +1423,7 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 			attempted := digest.Recorded
 			addressUsable := attempted && pushLedger.usableSince(attemptMark)
 			addressUnusable := attempted && !addressUsable
+			deliveredSession := digest.Sent && pushLedger.establishedSince(attemptMark)
 			if addressUsable {
 				anyPushAddressUsable = true
 			}
@@ -1436,10 +1437,11 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 					string(protocol.FailureFFmpegError), result.Stderr, batcher.FlushAndWait)
 				return
 			}
-			if digest.Failed && !digest.Sent && result.Error == nil && result.ExitCode == 0 {
-				// Every datagram failed locally without any delivery. The
-				// address is unusable; with no other address left the job must
-				// not complete on an exit code alone (C-137, C-138).
+			if digest.Failed && !digest.Sent && result.Error == nil && result.ExitCode == 0 &&
+				attempt+1 >= len(plannedOutput.addresses) {
+				// Every datagram failed locally without any delivery. With no
+				// other address left the job must not complete on an exit code
+				// alone (C-137, C-138); with one left the switch below runs.
 				jobFailed = true
 				w.reportFailureWithType(job.ID, result.ExitCode,
 					fmt.Sprintf("push target %s: all media sends failed locally", plannedOutput.target),
@@ -1453,7 +1455,11 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 			if attempt+1 >= len(plannedOutput.addresses) || jobCtx.Err() != nil || result.IsTimeout {
 				break
 			}
-			if pushMode == pushTransportDirect || attemptSetup.collect == nil || !addressUnusable {
+			// Media that already reached an address is not re-sent to the
+			// next one, even when that attempt then failed (C-137).
+			// Media that reached an address is never re-sent to the next one,
+			// even when the attempt fails afterwards (C-137).
+			if pushMode == pushTransportDirect || attemptSetup.collect == nil || !addressUnusable || deliveredSession {
 				break
 			}
 			log.Printf("Job %s: judged address %s was unreachable; trying %s",

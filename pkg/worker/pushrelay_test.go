@@ -8,8 +8,8 @@ import (
 )
 
 // TestPushTransportFor locks the protocol split: HTTP-shaped protocols keep
-// the request host through the proxy, UDP-carried protocols get a datagram
-// relay, and everything else is a byte stream.
+// the request host and the server's redirects through the proxy, UDP-carried
+// protocols get a datagram relay, and everything else is a byte stream.
 func TestPushTransportFor(t *testing.T) {
 	for _, tc := range []struct {
 		target string
@@ -20,7 +20,7 @@ func TestPushTransportFor(t *testing.T) {
 		{"rtmps://stream.example.test:443/live", pushTransportProxy},
 		{"rtsp://stream.example.test:554/live", pushTransportRTSP},
 		{"rtsps://stream.example.test:322/live", pushTransportProxy},
-		{"http://stream.example.test:8080/live", pushTransportTCP},
+		{"http://stream.example.test:8080/live", pushTransportProxy},
 		{"https://stream.example.test:8443/live", pushTransportProxy},
 		{"rtmpt://stream.example.test:8080/live", pushTransportProxy},
 		{"rtmpte://stream.example.test:8080/live", pushTransportProxy},
@@ -400,6 +400,46 @@ func TestJudgedUDPRelayOneWayUsesFirstDatagram(t *testing.T) {
 	}
 	if shouldRetryPush(relay) {
 		t.Error("a one-way UDP send must not be duplicated to another address")
+	}
+}
+
+// TestJudgedUDPRelayNoRouteRecordsFailedFlow pins C-139: a judged address the
+// host cannot route to must not abort the attempt as a setup error. The relay
+// still consumes ffmpeg's datagram, records the flow, and reports it failed so
+// the address decision can move on instead of the job failing INFRA.
+func TestJudgedUDPRelayNoRouteRecordsFailedFlow(t *testing.T) {
+	local, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	judged := "no-such-judged.invalid:9"
+	relay, err := newJudgedUDPRelay(local, judged, false)
+	if err != nil {
+		t.Fatalf("an unroutable judged address must not fail relay setup: %v", err)
+	}
+	defer relay.Close()
+
+	client, err := net.Dial("udp", relay.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := client.Write([]byte("media")); err != nil {
+		t.Fatal(err)
+	}
+
+	flow, ok := relay.flow("udp", "stream")
+	if !ok {
+		t.Fatal("the datagram was consumed but no flow was recorded")
+	}
+	if flow.Result != pushResultFailed {
+		t.Fatalf("flow result = %q, want failed", flow.Result)
+	}
+	if flow.Target != judged {
+		t.Fatalf("flow target = %q, want %q", flow.Target, judged)
+	}
+	if attempted, established := relay.Observed(); attempted || established {
+		t.Fatalf("Observed = (%v, %v), want no successful send", attempted, established)
 	}
 }
 

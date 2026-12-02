@@ -70,8 +70,9 @@ func pushTargetScheme(target string) string {
 }
 
 // pushTransportFor classifies a protocol by how its connection leaves ffmpeg.
-// TLS and the RTMPT tunnel need the forward proxy because it carries the
-// request host name separately from the judged socket; UDP-carried protocols
+// HTTP-shaped protocols need the forward proxy: TLS separates the request name
+// from the socket address, and an HTTP redirect is server guidance that must be
+// judged before the client's next request (C-130, C-131). UDP-carried protocols
 // need a datagram relay; every other protocol is a byte stream over TCP.
 func pushTransportFor(target string) pushTransport {
 	parsed, err := url.Parse(target)
@@ -80,12 +81,14 @@ func pushTransportFor(target string) pushTransport {
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	switch {
-	case scheme == "https", scheme == "rtmps", scheme == "rtsps":
+	case scheme == "http", scheme == "https", scheme == "rtmps", scheme == "rtsps":
 		// TLS separates the verification/SNI name from the socket address;
 		// the judged proxy keeps the request URL (and therefore SNI) while it
 		// CONNECTs to the attempt's judged address. A relay that replaced the
 		// host would hand TLS the loopback address instead of the name the
 		// request used, so every TLS family goes through the proxy (C-131).
+		// Plain HTTP uses the same proxy because an output redirect is a
+		// server-guided destination and only the proxy sees the reply header.
 		return pushTransportProxy
 	case strings.HasPrefix(scheme, "rtmpt"):
 		return pushTransportProxy
@@ -472,9 +475,10 @@ func (r *judgedTCPRelay) Close() {
 // upstream response the establishment fact; a one-way UDP protocol treats the
 // first forwarded datagram as use of that address and is never retried.
 type judgedUDPRelay struct {
-	local     *net.UDPConn
-	upstream  *net.UDPConn
-	handshake bool
+	local       *net.UDPConn
+	upstream    *net.UDPConn
+	handshake   bool
+	setupFailed bool
 	// judged is the upstream endpoint this relay forwards to, i.e. the judged
 	// address:port the connection list names as the flow's target.
 	judged string
@@ -483,6 +487,10 @@ type judgedUDPRelay struct {
 	client *net.UDPAddr
 	closed bool
 
+	// attempts counts datagrams ffmpeg handed to the relay; sent counts bytes
+	// that actually left the host towards the judged address. C-137 needs them
+	// apart: a local send failure is a flow element, not delivered media.
+	attempts atomic.Int64
 	sent     atomic.Int64
 	received atomic.Int64
 	// localFailed records a datagram the local host could not send at all
@@ -520,26 +528,33 @@ func startJudgedUDPRelayAt(judged string, localPort int, handshake bool) (*judge
 }
 
 func newJudgedUDPRelay(local *net.UDPConn, judged string, handshake bool) (*judgedUDPRelay, error) {
-	upstreamAddr, err := net.ResolveUDPAddr("udp", judged)
-	if err != nil {
-		_ = local.Close()
-		return nil, err
+	upstreamAddr, resolveErr := net.ResolveUDPAddr("udp", judged)
+	var upstream *net.UDPConn
+	dialErr := resolveErr
+	if resolveErr == nil {
+		upstream, dialErr = net.DialUDP("udp", nil, upstreamAddr)
+		if dialErr != nil {
+			upstream = nil
+		}
 	}
-	upstream, err := net.DialUDP("udp", nil, upstreamAddr)
-	if err != nil {
-		_ = local.Close()
-		return nil, err
-	}
+	// A judged address the host cannot reach or resolve must not abort the
+	// attempt before any element is recorded: C-139 makes that a local send
+	// failure of this address's datagram flow, which the address decision then
+	// reads as "unusable". Keep the local socket so ffmpeg's datagrams are
+	// consumed and counted, and report every send as failed.
 	// The sender bursts a whole segment; a small kernel buffer would drop
 	// datagrams before the forwarding goroutine reads them.
 	_ = local.SetReadBuffer(4 << 20)
-	_ = upstream.SetReadBuffer(1 << 20)
+	if upstream != nil {
+		_ = upstream.SetReadBuffer(1 << 20)
+	}
 	relay := &judgedUDPRelay{
-		local:     local,
-		upstream:  upstream,
-		handshake: handshake,
-		judged:    judged,
-		drained:   make(chan struct{}),
+		local:       local,
+		upstream:    upstream,
+		handshake:   handshake,
+		setupFailed: dialErr != nil,
+		judged:      judged,
+		drained:     make(chan struct{}),
 	}
 	relay.work.Add(2)
 	go func() {
@@ -569,18 +584,26 @@ func (r *judgedUDPRelay) forwardToJudged() {
 		r.mu.Lock()
 		r.client = client
 		r.mu.Unlock()
-		r.sent.Add(int64(n))
+		r.attempts.Add(int64(n))
+		if r.setupFailed {
+			r.localFailed.Store(true)
+			continue
+		}
 		if _, err := r.upstream.Write(buf[:n]); err != nil {
 			if localDatagramSendFailed(err) {
 				r.localFailed.Store(true)
 			}
 			return
 		}
+		r.sent.Add(int64(n))
 	}
 }
 
 func (r *judgedUDPRelay) forwardToFFmpeg() {
 	buf := make([]byte, 65535)
+	if r.upstream == nil {
+		return
+	}
 	for {
 		n, err := r.upstream.Read(buf)
 		if err != nil {
@@ -597,6 +620,7 @@ func (r *judgedUDPRelay) forwardToFFmpeg() {
 }
 
 func (r *judgedUDPRelay) BeginAttempt() {
+	r.attempts.Store(0)
 	r.sent.Store(0)
 	r.received.Store(0)
 }
@@ -607,7 +631,7 @@ func (r *judgedUDPRelay) Observed() (bool, bool) {
 	if !r.handshake {
 		return sent > 0, sent > 0
 	}
-	return sent > 0, r.received.Load() > 0
+	return r.attempts.Load() > 0, r.received.Load() > 0
 }
 
 // Forwarded reports how many bytes this relay carried towards the judged
@@ -622,7 +646,7 @@ func (r *judgedUDPRelay) Forwarded() int64 {
 // `failed` (C-139, C-142).
 func (r *judgedUDPRelay) FlowResult() (attempted, failed bool) {
 	r.finishAttempt()
-	return r.sent.Load() > 0, r.localFailed.Load()
+	return r.attempts.Load() > 0, r.localFailed.Load()
 }
 
 // flow renders this relay's attempt as one C-134 datagram element. A relay that
@@ -638,7 +662,8 @@ func (r *judgedUDPRelay) flow(family, purpose string) (pushDatagramFlow, bool) {
 	if failed {
 		result = pushResultFailed
 	}
-	return pushDatagramFlow{Family: family, Purpose: purpose, Target: r.judged, Result: result}, true
+	return pushDatagramFlow{Family: family, Purpose: purpose, Target: r.judged, Result: result,
+		Sent: r.sent.Load() > 0}, true
 }
 
 // localDatagramSendFailed separates "the host could not send" from an
@@ -677,6 +702,10 @@ func (r *judgedUDPRelay) finishAttempt() {
 	// sockets immediately would silently drop the tail of the media.
 	_ = r.local.SetReadDeadline(time.Now().Add(udpDrainWindow))
 	<-r.drained
+	if r.upstream == nil {
+		r.work.Wait()
+		return
+	}
 	_ = r.upstream.SetReadDeadline(time.Now().Add(udpDrainWindow))
 	r.work.Wait()
 	_ = r.upstream.Close()

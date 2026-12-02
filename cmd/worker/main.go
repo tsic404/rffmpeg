@@ -389,8 +389,16 @@ func logCapabilities(caps *protocol.WorkerCapabilities) {
 }
 
 // ffmpegProbeAdapter adapts FFmpegProbe to capabilities.FFmpegProber interface.
+// The Vulkan capability check is part of the interface the detector uses, so
+// the adapter must forward it: a named field does not promote the method.
 type ffmpegProbeAdapter struct {
 	probe *worker.FFmpegProbe
+}
+
+var _ capabilities.VulkanEncoderProber = (*ffmpegProbeAdapter)(nil)
+
+func (a *ffmpegProbeAdapter) VulkanEncoderSupported(ctx context.Context, name string) bool {
+	return a.probe.VulkanEncoderSupported(ctx, name)
 }
 
 func (a *ffmpegProbeAdapter) Probe(ctx context.Context) (*capabilities.FFmpegInfo, error) {

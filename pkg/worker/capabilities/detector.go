@@ -13,7 +13,14 @@ import (
 // Detector detects worker capabilities including FFmpeg encoders/decoders and GPU devices.
 type Detector struct {
 	ffmpegProbe FFmpegProber
-	gpuDetector *gpu.Detector
+	gpuDetector GPUDetector
+}
+
+// GPUDetector reports the host's GPU devices. The production detector uses the
+// real probe; tests substitute a device list to exercise a host that has a
+// usable Vulkan device.
+type GPUDetector interface {
+	DetectGPUDevices() []gpu.Device
 }
 
 // FFmpegProber is an interface for probing FFmpeg capabilities.
@@ -45,9 +52,16 @@ type CodecInfo struct {
 
 // NewDetector creates a new capabilities detector.
 func NewDetector(ffmpegProbe FFmpegProber) *Detector {
+	return NewDetectorWithGPUProbe(ffmpegProbe, gpu.NewDetector())
+}
+
+// NewDetectorWithGPUProbe creates a detector with an explicit GPU source. The
+// real detector passes gpu.NewDetector(); a caller that controls the device
+// list can exercise the same encoder registration path.
+func NewDetectorWithGPUProbe(ffmpegProbe FFmpegProber, gpus GPUDetector) *Detector {
 	return &Detector{
 		ffmpegProbe: ffmpegProbe,
-		gpuDetector: gpu.NewDetector(),
+		gpuDetector: gpus,
 	}
 }
 
@@ -68,7 +82,7 @@ func (d *Detector) Detect(ctx context.Context) (*protocol.WorkerCapabilities, er
 			log.Printf("Warning: FFmpeg probe failed: %v", err)
 		} else {
 			ffmpegVersion = info.Version
-			videoEncoders = convertEncoders(info.Encoders, gpuDevices)
+			videoEncoders = filterUnprovenVulkan(ctx, convertEncoders(info.Encoders, gpuDevices), d.ffmpegProbe)
 			videoDecoders = convertDecoders(info.Decoders)
 			log.Printf("Detected FFmpeg version: %s", ffmpegVersion)
 			log.Printf("Detected %d encoders (%d video), %d decoders (%d video)",
@@ -190,6 +204,31 @@ func (d *Detector) DetectWithConfig(ctx context.Context, cfg *Config) (*protocol
 	return caps, nil
 }
 
+// VulkanEncoderProber is implemented by a prober that can prove the host can
+// actually initialise a named Vulkan encoder. ffmpeg lists every compiled
+// Vulkan encoder even without a Vulkan-capable device, so the listing is not an
+// availability fact (C-77/C-81).
+type VulkanEncoderProber interface {
+	VulkanEncoderSupported(ctx context.Context, encoderName string) bool
+}
+
+// filterUnprovenVulkan drops Vulkan encoders whose actual encode capability the
+// prober cannot confirm. A prober that cannot answer at all is treated as "no
+// proof": reporting an encoder the host cannot open is worse than omitting it.
+func filterUnprovenVulkan(ctx context.Context, encoders []protocol.EncoderInfo, prober FFmpegProber) []protocol.EncoderInfo {
+	checker, canProbe := prober.(VulkanEncoderProber)
+	result := make([]protocol.EncoderInfo, 0, len(encoders))
+	for _, enc := range encoders {
+		if strings.HasSuffix(enc.Name, "_vulkan") {
+			if !canProbe || !checker.VulkanEncoderSupported(ctx, enc.Name) {
+				continue
+			}
+		}
+		result = append(result, enc)
+	}
+	return result
+}
+
 // Config holds configuration for capability detection.
 type Config struct {
 	AutoDetectCodecs    bool
@@ -261,6 +300,11 @@ func hasCorrespondingGPUDevice(encoderName string, gpuDevices []gpu.Device) bool
 			if dev.Type == gpu.DeviceTypeVideoToolbox {
 				return true
 			}
+		case strings.HasSuffix(encoderName, "_vulkan"):
+			// Vulkan Video is vendor-neutral: any accessible GPU device is a
+			// candidate. A driver without Vulkan support fails the encoder at
+			// execution time, where the same-family software fallback applies.
+			return true
 		}
 	}
 	return false

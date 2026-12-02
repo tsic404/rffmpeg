@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -49,6 +50,11 @@ type judgedHTTPProxy struct {
 
 	attemptDials       atomic.Int64
 	attemptEstablished atomic.Int64
+	// attemptForwarded counts request-body bytes the transport consumed, i.e.
+	// media actually handed to the judged address. It survives a failed
+	// attempt so the caller can tell a receiver that accepted media and then
+	// failed (no second address, C-137) from one that failed before any media.
+	attemptForwarded atomic.Int64
 
 	// ledger records server-guided redirects that leave the judged set, so the
 	// job's connection list carries them as blocked elements (C-130).
@@ -114,10 +120,17 @@ func (p *judgedHTTPProxy) URL() string {
 func (p *judgedHTTPProxy) BeginAttempt() {
 	p.attemptDials.Store(0)
 	p.attemptEstablished.Store(0)
+	p.attemptForwarded.Store(0)
 	p.mu.Lock()
 	p.attemptTarget = ""
 	p.attemptTLS = false
 	p.mu.Unlock()
+}
+
+// Forwarded reports how many media bytes the current attempt handed to the
+// judged address, even when the attempt later failed.
+func (p *judgedHTTPProxy) Forwarded() int64 {
+	return p.attemptForwarded.Load()
 }
 
 // SetAttemptTarget pins this attempt's judged endpoint. The request host stays
@@ -201,32 +214,68 @@ func (p *judgedHTTPProxy) handle(w http.ResponseWriter, r *http.Request) {
 	stop := context.AfterFunc(p.ctx, cancel)
 	defer stop()
 
-	out := r.Clone(ctx)
-	out.RequestURI = ""
-	// Dial the validated literal. The request hostname is carried separately
-	// as Host, so a receiver that routes by domain still sees the name the
-	// request used while the socket lands on the judged address.
-	out.URL.Scheme = "http"
-	out.URL.Host = target
-	if p.host != "" {
-		out.Host = p.host
-	}
-	response, err := p.transport.RoundTrip(out)
+	requestURL := *r.URL
+	// The body is buffered when it fits: a redirect answered before the media
+	// was taken can then be followed with the identical payload. A body too
+	// large to buffer streams through and is never replayed.
+	head, replayable, err := p.readBody(r.Body)
 	if err != nil {
-		http.Error(w, "target request failed", http.StatusBadGateway)
+		http.Error(w, "cannot read request body", http.StatusBadRequest)
 		return
 	}
-	// A plain proxied request established once the receiver answered it; the
-	// proxy's own 502 above is the only failure this path can produce.
-	p.attemptEstablished.Add(1)
-	defer response.Body.Close()
-	// A redirect is the server's guidance to another target. When that target
-	// is outside the judged set the job's list records it as blocked, so the
-	// address is judged unusable instead of the guidance being followed
-	// (C-130, C-137).
-	if location := response.Header.Get("Location"); response.StatusCode >= 300 && response.StatusCode <= 399 && location != "" {
-		p.recordGuidance(location)
+	guided := false
+	var response *http.Response
+	// A client whose own redirect handling is off (the production ffmpeg)
+	// cannot follow a server's guidance, so the proxy follows an in-set target
+	// itself. Only bytes the receiver did not take (a redirect response) are
+	// replayed: media the address delivered is never sent again (C-137).
+	for redirects := 0; ; redirects++ {
+		reader := io.Reader(bytes.NewReader(head))
+		if !replayable {
+			reader = io.MultiReader(bytes.NewReader(head), r.Body)
+		}
+		rr := &replayBody{rest: reader}
+		response, err = p.doRequest(ctx, r, &requestURL, target, rr, r.ContentLength)
+		if err != nil {
+			if guided {
+				p.ledger.recordSessionOrigin(
+					pushConnectionKind{family: redirectFamily(requestURL.Scheme), purpose: "session"},
+					target, true, false, pushOriginServer)
+			}
+			http.Error(w, "target request failed", http.StatusBadGateway)
+			return
+		}
+		p.attemptEstablished.Add(1)
+		if guided {
+			p.ledger.recordSessionOrigin(
+				pushConnectionKind{family: redirectFamily(requestURL.Scheme), purpose: "session"},
+				target, true, true, pushOriginServer)
+		}
+		location := response.Header.Get("Location")
+		if response.StatusCode < 300 || response.StatusCode > 399 || location == "" {
+			// The request was processed: the bytes written to this address are
+			// the attempt's delivered media.
+			p.attemptForwarded.Add(int64(len(rr.read)))
+			break
+		}
+		guidedURL, guidedTarget, inSet := p.guidance(location)
+		if !inSet {
+			// Guidance outside the judged set never gets a connection; the
+			// element records it as blocked so the address is judged unusable.
+			p.recordGuidance(location)
+			break
+		}
+		if redirects >= maxProxyRedirects || !replayable {
+			// The guidance loops or the body is too large to replay: the
+			// redirect is handed to the client and nothing is re-sent.
+			break
+		}
+		response.Body.Close()
+		requestURL = *guidedURL
+		target = guidedTarget
+		guided = true
 	}
+	defer response.Body.Close()
 	for key, values := range response.Header {
 		for _, value := range values {
 			w.Header().Add(key, value)
@@ -234,6 +283,111 @@ func (p *judgedHTTPProxy) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(response.StatusCode)
 	_, _ = io.Copy(w, response.Body)
+}
+
+const (
+	// maxProxyRedirects bounds the guided sessions one request may follow.
+	maxProxyRedirects = 5
+	// maxProxyReplay bounds the body a guided session may replay.
+	maxProxyReplay = 8 << 20
+)
+
+// readBody buffers the request body for a guided replay. A body larger than
+// maxProxyReplay is returned as a prefix plus the unread stream and cannot be
+// replayed.
+func (p *judgedHTTPProxy) readBody(body io.ReadCloser) ([]byte, bool, error) {
+	if body == nil {
+		return nil, true, nil
+	}
+	head, err := io.ReadAll(io.LimitReader(body, maxProxyReplay+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(head) <= maxProxyReplay {
+		return head, true, nil
+	}
+	return head, false, nil
+}
+
+// replayBody records what one request consumed so the caller can count media
+// the judged address received.
+type replayBody struct {
+	rest io.Reader
+	read []byte
+}
+
+func (b *replayBody) Read(p []byte) (int, error) {
+	n, err := b.rest.Read(p)
+	if n > 0 {
+		b.read = append(b.read, p[:n]...)
+	}
+	return n, err
+}
+
+// doRequest sends one request to a judged literal. The URL host is carried as
+// Host so name-based receivers and request paths see what the original request
+// asked for.
+func (p *judgedHTTPProxy) doRequest(ctx context.Context, r *http.Request, u *url.URL, target string, body io.Reader, length int64) (*http.Response, error) {
+	out := r.Clone(ctx)
+	out.RequestURI = ""
+	out.URL = &url.URL{Scheme: "http", Host: target, Path: u.Path, RawPath: u.RawPath, RawQuery: u.RawQuery}
+	out.Host = u.Host
+	if p.host != "" {
+		out.Host = p.host
+	}
+	if r.Body != nil {
+		out.Body = io.NopCloser(body)
+		out.ContentLength = length
+	}
+	out.GetBody = nil
+	return p.transport.RoundTrip(out)
+}
+
+// guidance classifies a redirect target. It returns the parsed URL, the judged
+// literal a follow-up request would dial, and whether the guidance stays inside
+// the judged set. Only the judged set's own literals and the request's own host
+// name map to a judged address; any other name is outside, because resolving it
+// would be a fresh address decision (C-130).
+func (p *judgedHTTPProxy) guidance(location string) (*url.URL, string, bool) {
+	parsed, err := url.Parse(location)
+	if err != nil || parsed.Host == "" {
+		return nil, "", false
+	}
+	if strings.ToLower(parsed.Scheme) != "http" {
+		return parsed, "", false
+	}
+	host := parsed.Hostname()
+	port := parsed.Port()
+	if port == "" {
+		port = "80"
+	}
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		addr = addr.Unmap()
+		if _, ok := p.allowed[addr]; ok {
+			return parsed, net.JoinHostPort(addr.String(), port), true
+		}
+		return parsed, "", false
+	}
+	if !strings.EqualFold(host, p.requestHostname()) {
+		return parsed, "", false
+	}
+	target := p.attemptJudgedTarget()
+	if target == "" {
+		return parsed, "", false
+	}
+	targetHost, _, splitErr := net.SplitHostPort(target)
+	if splitErr != nil {
+		targetHost = target
+	}
+	addr, parseErr := netip.ParseAddr(targetHost)
+	if parseErr != nil {
+		return parsed, "", false
+	}
+	addr = addr.Unmap()
+	if _, ok := p.allowed[addr]; !ok {
+		return parsed, "", false
+	}
+	return parsed, net.JoinHostPort(addr.String(), port), true
 }
 
 func (p *judgedHTTPProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
@@ -418,21 +572,10 @@ func (p *judgedHTTPProxy) resolveJudged(hostport string) (string, error) {
 		}
 		return net.JoinHostPort(addr.String(), port), nil
 	}
-	addrs, err := net.DefaultResolver.LookupNetIP(context.Background(), "ip", host)
-	if err != nil || len(addrs) == 0 {
-		return "", errProxyTargetDenied
-	}
-	var first netip.Addr
-	for _, addr := range addrs {
-		addr = addr.Unmap()
-		if _, ok := p.allowed[addr]; !ok {
-			return "", errProxyTargetDenied
-		}
-		if !first.IsValid() {
-			first = addr
-		}
-	}
-	return net.JoinHostPort(first.String(), port), nil
+	// C-130 judges addresses, not names: a name the job never asked for is
+	// not resolved here, because a second DNS answer would be an address the
+	// caller could steer the proxy to after the judged set was frozen.
+	return "", errProxyTargetDenied
 }
 
 func (p *judgedHTTPProxy) attemptJudgedTarget() string {
