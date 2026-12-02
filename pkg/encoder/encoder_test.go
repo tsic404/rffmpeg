@@ -83,6 +83,9 @@ func TestEncoderFamilyCodecFormat(t *testing.T) {
 		{EncoderVP8VAAPI, CodecVP8},
 		{EncoderMpeg2Video, CodecMPEG2},
 		{EncoderMpeg2VAAPI, CodecMPEG2},
+		{EncoderH264Vulkan, CodecH264},
+		{EncoderHEVCVulkan, CodecHEVC},
+		{EncoderAV1Vulkan, CodecAV1},
 		{EncoderMpeg4, CodecMPEG4},
 	}
 
@@ -109,6 +112,9 @@ func TestEncoderFamilyIsHardware(t *testing.T) {
 		{EncoderLibVPX, false},
 		{EncoderVP9NVENC, true},
 		{EncoderLibSVTAV1, false},
+		{EncoderH264Vulkan, true},
+		{EncoderHEVCVulkan, true},
+		{EncoderAV1Vulkan, true},
 		{EncoderAV1NVENC, true},
 	}
 

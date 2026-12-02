@@ -87,7 +87,8 @@ func (w *Worker) openPushAttempt(plannedOutput jobOutput, pushMode pushTransport
 				attempted, established := pushProxy.Observed()
 				ledger.recordSession(sessionKind, judged, attempted, established)
 			},
-			close: noop,
+			forwarded: pushProxy.Forwarded,
+			close:     noop,
 		}, nil
 	case pushTransportUDP:
 		if plannedOutput.isRTP() {

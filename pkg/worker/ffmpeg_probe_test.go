@@ -99,6 +99,8 @@ func TestIsHardwareCodec(t *testing.T) {
 		{"vaapi encoder", "h264_vaapi", true},
 		{"amf encoder", "h264_amf", true},
 		{"videotoolbox encoder", "h264_videotoolbox", true},
+		{"vulkan encoder", "h264_vulkan", true},
+		{"vulkan codec", "av1_vulkan", true},
 		{"cuvid decoder", "h264_cuvid", true},
 		{"vdpau decoder", "h264_vdpau", true},
 		{"nvdec decoder", "h264_nvdec", true},

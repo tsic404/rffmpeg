@@ -401,6 +401,10 @@ acceptance_cleanup() {
 		done < "$PIDFILE"
 		: > "$PIDFILE"
 	fi
+	if [[ "${RFFMPEG_KEEP_TMP:-}" == "1" ]]; then
+		echo "kept run directory: $TMP_ROOT" >&2
+		return 0
+	fi
 	case "$TMP_ROOT" in
 	"$TMP_PARENT"/rffmpeg-acceptance.*) rm -rf -- "$TMP_ROOT" ;;
 	*) echo "refusing to remove unexpected run directory: $TMP_ROOT" >&2 ;;

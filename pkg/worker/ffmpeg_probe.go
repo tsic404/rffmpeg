@@ -289,6 +289,20 @@ func parseCodecOutput(output string) []CodecInfo {
 	return codecs
 }
 
+// VulkanEncoderSupported reports whether this build can actually initialise
+// the named Vulkan encoder against the host's Vulkan device. ffmpeg lists every
+// compiled Vulkan encoder even when the driver exposes no Vulkan Video encode
+// support, so a one-frame encode is the only reliable capability fact
+// (C-77/C-81).
+func (p *FFmpegProbe) VulkanEncoderSupported(ctx context.Context, name string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, p.ffmpegPath, "-hide_banner", "-v", "error",
+		"-init_hw_device", "vulkan", "-f", "lavfi", "-i", "nullsrc=s=64x64:d=0.1",
+		"-frames:v", "1", "-c:v", name, "-f", "null", "-")
+	return cmd.Run() == nil
+}
+
 // isHardwareCodec checks if a codec name indicates hardware acceleration
 // Hardware-accelerated codecs typically have suffixes like:
 // - _nvenc (NVIDIA)
@@ -296,6 +310,7 @@ func parseCodecOutput(output string) []CodecInfo {
 // - _vaapi (VA-API, Linux)
 // - _amf (AMD AMF)
 // - _videotoolbox (macOS)
+// - _vulkan (Vulkan Video, vendor-neutral)
 // - _cuvid (NVIDIA decode)
 // - _vdpau (VDPAU, Linux)
 func isHardwareCodec(name string) bool {
@@ -305,6 +320,7 @@ func isHardwareCodec(name string) bool {
 		"_vaapi",
 		"_amf",
 		"_videotoolbox",
+		"_vulkan",
 		"_cuvid",
 		"_vdpau",
 		"_nvdec",

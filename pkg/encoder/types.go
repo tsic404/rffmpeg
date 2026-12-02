@@ -44,20 +44,22 @@ type EncoderFamily string
 
 const (
 	// H.264 encoders
-	EncoderLibX264   EncoderFamily = "libx264"
-	EncoderH264NVENC EncoderFamily = "h264_nvenc"
-	EncoderH264QSV   EncoderFamily = "h264_qsv"
-	EncoderH264VAAPI EncoderFamily = "h264_vaapi"
-	EncoderH264AMF   EncoderFamily = "h264_amf"
-	EncoderH264VT    EncoderFamily = "h264_videotoolbox"
+	EncoderLibX264    EncoderFamily = "libx264"
+	EncoderH264NVENC  EncoderFamily = "h264_nvenc"
+	EncoderH264QSV    EncoderFamily = "h264_qsv"
+	EncoderH264VAAPI  EncoderFamily = "h264_vaapi"
+	EncoderH264AMF    EncoderFamily = "h264_amf"
+	EncoderH264VT     EncoderFamily = "h264_videotoolbox"
+	EncoderH264Vulkan EncoderFamily = "h264_vulkan"
 
 	// HEVC encoders
-	EncoderLibX265   EncoderFamily = "libx265"
-	EncoderHEVCNVENC EncoderFamily = "hevc_nvenc"
-	EncoderHEVCQSV   EncoderFamily = "hevc_qsv"
-	EncoderHEVCVAAPI EncoderFamily = "hevc_vaapi"
-	EncoderHEVCAMF   EncoderFamily = "hevc_amf"
-	EncoderHEVCVT    EncoderFamily = "hevc_videotoolbox"
+	EncoderLibX265    EncoderFamily = "libx265"
+	EncoderHEVCNVENC  EncoderFamily = "hevc_nvenc"
+	EncoderHEVCQSV    EncoderFamily = "hevc_qsv"
+	EncoderHEVCVAAPI  EncoderFamily = "hevc_vaapi"
+	EncoderHEVCAMF    EncoderFamily = "hevc_amf"
+	EncoderHEVCVT     EncoderFamily = "hevc_videotoolbox"
+	EncoderHEVCVulkan EncoderFamily = "hevc_vulkan"
 
 	// VP9 encoders
 	EncoderLibVPX   EncoderFamily = "libvpx-vp9"
@@ -71,6 +73,7 @@ const (
 	EncoderAV1NVENC  EncoderFamily = "av1_nvenc"
 	EncoderAV1QSV    EncoderFamily = "av1_qsv"
 	EncoderAV1VAAPI  EncoderFamily = "av1_vaapi"
+	EncoderAV1Vulkan EncoderFamily = "av1_vulkan"
 
 	// VP8 encoders
 	EncoderLibVPX8  EncoderFamily = "libvpx"
@@ -92,13 +95,15 @@ func (e EncoderFamily) String() string {
 // CodecFormat returns the codec format for the encoder family.
 func (e EncoderFamily) CodecFormat() CodecFormat {
 	switch e {
-	case EncoderLibX264, EncoderH264NVENC, EncoderH264QSV, EncoderH264VAAPI, EncoderH264AMF, EncoderH264VT:
+	case EncoderLibX264, EncoderH264NVENC, EncoderH264QSV, EncoderH264VAAPI, EncoderH264AMF, EncoderH264VT,
+		EncoderH264Vulkan:
 		return CodecH264
-	case EncoderLibX265, EncoderHEVCNVENC, EncoderHEVCQSV, EncoderHEVCVAAPI, EncoderHEVCAMF, EncoderHEVCVT:
+	case EncoderLibX265, EncoderHEVCNVENC, EncoderHEVCQSV, EncoderHEVCVAAPI, EncoderHEVCAMF, EncoderHEVCVT,
+		EncoderHEVCVulkan:
 		return CodecHEVC
 	case EncoderLibVPX, EncoderVP9NVENC, EncoderVP9QSV, EncoderVP9VAAPI:
 		return CodecVP9
-	case EncoderLibSVTAV1, EncoderLibAOM, EncoderAV1NVENC, EncoderAV1QSV, EncoderAV1VAAPI:
+	case EncoderLibSVTAV1, EncoderLibAOM, EncoderAV1NVENC, EncoderAV1QSV, EncoderAV1VAAPI, EncoderAV1Vulkan:
 		return CodecAV1
 	case EncoderLibVPX8, EncoderVP8VAAPI:
 		return CodecVP8
@@ -115,9 +120,11 @@ func (e EncoderFamily) CodecFormat() CodecFormat {
 func (e EncoderFamily) IsHardware() bool {
 	switch e {
 	case EncoderH264NVENC, EncoderH264QSV, EncoderH264VAAPI, EncoderH264AMF, EncoderH264VT,
+		EncoderH264Vulkan,
 		EncoderHEVCNVENC, EncoderHEVCQSV, EncoderHEVCVAAPI, EncoderHEVCAMF, EncoderHEVCVT,
+		EncoderHEVCVulkan,
 		EncoderVP9NVENC, EncoderVP9QSV, EncoderVP9VAAPI,
-		EncoderAV1NVENC, EncoderAV1QSV, EncoderAV1VAAPI,
+		EncoderAV1NVENC, EncoderAV1QSV, EncoderAV1VAAPI, EncoderAV1Vulkan,
 		EncoderVP8VAAPI, EncoderMpeg2VAAPI:
 		return true
 	default:

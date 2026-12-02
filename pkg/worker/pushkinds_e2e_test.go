@@ -995,6 +995,7 @@ func TestPushIgnoresInheritedProxyEnvironment(t *testing.T) {
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		buf := make([]byte, 4096)
 		n, _ := conn.Read(buf)
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
 		requests <- n
 	}()
 
@@ -1037,7 +1038,15 @@ if [ -n "${http_proxy:-}" ]; then
   dial_port="${proxy##*:}"
 fi
 exec 3<>"/dev/tcp/${dial_host}/${dial_port}" || exit 1
-printf 'GET /live HTTP/1.1\r\nHost: judged\r\n\r\n' >&3
+if [ -n "${http_proxy:-}" ]; then
+  printf 'GET http://%s:%s/live HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n\r\n' "$host" "$port" "$host" "$port" >&3
+else
+  printf 'GET /live HTTP/1.1\r\nHost: judged\r\nConnection: close\r\n\r\n' >&3
+fi
+while IFS= read -r line <&3; do
+  line="${line%$'\r'}"
+  [ -z "$line" ] && break
+done
 exec 3>&-
 exit 0
 `), stack.server.URL, t.TempDir())

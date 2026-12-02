@@ -607,6 +607,24 @@ func TestRewrite_ParamFateNotification(t *testing.T) {
 			params:   map[string]string{"crf": "23", "preset": "slow"},
 			wantLine: "[rffmpeg] h264_nvenc params: -crf 23 → -cq 23, -preset slow → -preset p7",
 		},
+		{
+			name:     "vulkan upgrade reports crf as its qp option",
+			target:   encoder.EncoderH264Vulkan,
+			params:   map[string]string{"crf": "23"},
+			wantLine: "[rffmpeg] h264_vulkan params: -crf 23 → -qp 23",
+		},
+		{
+			name:     "vulkan encoder has no preset option",
+			target:   encoder.EncoderH264Vulkan,
+			params:   map[string]string{"crf": "23", "preset": "fast"},
+			wantLine: "[rffmpeg] h264_vulkan params: -crf 23 → -qp 23, -preset fast (not supported by h264_vulkan)",
+		},
+		{
+			name:     "vulkan tune value domain is converted",
+			target:   encoder.EncoderH264Vulkan,
+			params:   map[string]string{"tune": "film"},
+			wantLine: "[rffmpeg] h264_vulkan params: -tune film → -tune hq",
+		},
 	}
 
 	for _, tt := range tests {

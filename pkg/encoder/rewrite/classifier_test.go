@@ -88,6 +88,19 @@ func TestScenarioClassifier_Classify(t *testing.T) {
 			expectError:    false,
 		},
 		{
+			name: "unavailable vulkan encoder falls back to software",
+			request: &EncoderRewriteRequest{
+				SpecifiedEncoder: encoder.EncoderH264Vulkan,
+				HardwareCapabilities: HardwareCapabilities{
+					AvailableEncoders: []encoder.EncoderFamily{encoder.EncoderLibX264},
+					SoftwareEncoders:  []encoder.EncoderFamily{encoder.EncoderLibX264},
+					SupportedCodecs:   []encoder.CodecFormat{encoder.CodecH264},
+				},
+			},
+			expectedResult: ScenarioSpecifiedEncoderUnsupportedFallbackSoftware,
+			expectError:    false,
+		},
+		{
 			name: "format not available",
 			request: &EncoderRewriteRequest{
 				SpecifiedEncoder: encoder.EncoderH264NVENC,
@@ -297,5 +310,31 @@ func TestScenarioClassifier_SelectTargetEncoder(t *testing.T) {
 				t.Errorf("expected encoder %s, got %s", tt.expectedResult, result)
 			}
 		})
+	}
+}
+
+// TestUnavailableVulkanFallsBackToSoftware covers the explicit-encoder case:
+// a Vulkan encoder the worker does not register (because the host cannot
+// initialise it) must select the codec's software baseline, not fail as an
+// unknown encoder name.
+func TestUnavailableVulkanFallsBackToSoftware(t *testing.T) {
+	classifier := NewScenarioClassifier()
+	req := &EncoderRewriteRequest{
+		SpecifiedEncoder: encoder.EncoderH264Vulkan,
+		HardwareCapabilities: HardwareCapabilities{
+			AvailableEncoders: []encoder.EncoderFamily{encoder.EncoderLibX264},
+			SoftwareEncoders:  []encoder.EncoderFamily{encoder.EncoderLibX264},
+			SupportedCodecs:   []encoder.CodecFormat{encoder.CodecH264},
+		},
+	}
+	scenario, err := classifier.Classify(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Classify: %v", err)
+	}
+	if scenario != ScenarioSpecifiedEncoderUnsupportedFallbackSoftware {
+		t.Fatalf("scenario = %v, want software fallback", scenario)
+	}
+	if target := classifier.SelectTargetEncoder(scenario, req); target != encoder.EncoderLibX264 {
+		t.Fatalf("target = %q, want libx264", target)
 	}
 }

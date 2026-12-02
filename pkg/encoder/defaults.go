@@ -1,5 +1,7 @@
 package encoder
 
+import "strings"
+
 // DefaultMapping creates and returns an EncoderMapping pre-populated with
 // all standard encoder families, parameter translation rules, and hardware
 // parameter injection rules.
@@ -29,6 +31,7 @@ func registerEncoderFamilies(m *EncoderMapping) {
 	m.RegisterEncoder(EncoderH264VAAPI, CodecH264)
 	m.RegisterEncoder(EncoderH264AMF, CodecH264)
 	m.RegisterEncoder(EncoderH264VT, CodecH264)
+	m.RegisterEncoder(EncoderH264Vulkan, CodecH264)
 
 	// HEVC encoders
 	m.RegisterEncoder(EncoderLibX265, CodecHEVC)
@@ -37,6 +40,7 @@ func registerEncoderFamilies(m *EncoderMapping) {
 	m.RegisterEncoder(EncoderHEVCVAAPI, CodecHEVC)
 	m.RegisterEncoder(EncoderHEVCAMF, CodecHEVC)
 	m.RegisterEncoder(EncoderHEVCVT, CodecHEVC)
+	m.RegisterEncoder(EncoderHEVCVulkan, CodecHEVC)
 
 	// VP9 encoders
 	m.RegisterEncoder(EncoderLibVPX, CodecVP9)
@@ -50,6 +54,7 @@ func registerEncoderFamilies(m *EncoderMapping) {
 	m.RegisterEncoder(EncoderAV1NVENC, CodecAV1)
 	m.RegisterEncoder(EncoderAV1QSV, CodecAV1)
 	m.RegisterEncoder(EncoderAV1VAAPI, CodecAV1)
+	m.RegisterEncoder(EncoderAV1Vulkan, CodecAV1)
 
 	// VP8 encoders
 	m.RegisterEncoder(EncoderLibVPX8, CodecVP8)
@@ -120,6 +125,38 @@ func registerParameterTranslations(m *EncoderMapping) {
 		{SourceParam: "crf", TargetParam: "cq", Description: "CRF to constant quality"},
 		{SourceParam: "preset", TargetParam: "preset", Description: "Preset parameter"},
 		{SourceParam: "b:v", TargetParam: "b:v", Description: "Bitrate"},
+	})
+
+	// libx264 → h264_vulkan parameter translations. Vulkan has no preset
+	// option; its tune domain is not x264's, so the value is mapped.
+	m.AddParameterTranslations(EncoderLibX264, EncoderH264Vulkan, []ParameterRule{
+		{SourceParam: "crf", TargetParam: "qp", Description: "CRF as constant quantizer"},
+		{SourceParam: "profile", TargetParam: "profile", Description: "H.264 profile"},
+		{SourceParam: "b:v", TargetParam: "b:v", Description: "Bitrate"},
+		{SourceParam: "maxrate", TargetParam: "maxrate", Description: "Max bitrate"},
+		{SourceParam: "bufsize", TargetParam: "bufsize", Description: "Buffer size"},
+		{SourceParam: "preset", TargetParam: "", Description: "Vulkan encoders have no preset option"},
+		{SourceParam: "tune", TargetParam: "tune", Converter: x264TuneToVulkan, Description: "Tune value domains differ"},
+	})
+
+	// libx265 → hevc_vulkan parameter translations.
+	m.AddParameterTranslations(EncoderLibX265, EncoderHEVCVulkan, []ParameterRule{
+		{SourceParam: "crf", TargetParam: "qp", Description: "CRF as constant quantizer"},
+		{SourceParam: "profile", TargetParam: "profile", Description: "HEVC profile"},
+		{SourceParam: "b:v", TargetParam: "b:v", Description: "Bitrate"},
+		{SourceParam: "maxrate", TargetParam: "maxrate", Description: "Max bitrate"},
+		{SourceParam: "bufsize", TargetParam: "bufsize", Description: "Buffer size"},
+		{SourceParam: "preset", TargetParam: "", Description: "Vulkan encoders have no preset option"},
+		{SourceParam: "tune", TargetParam: "tune", Converter: x264TuneToVulkan, Description: "Tune value domains differ"},
+	})
+
+	// libsvtav1 → av1_vulkan parameter translations.
+	m.AddParameterTranslations(EncoderLibSVTAV1, EncoderAV1Vulkan, []ParameterRule{
+		{SourceParam: "crf", TargetParam: "qp", Description: "CRF as constant quantizer"},
+		{SourceParam: "b:v", TargetParam: "b:v", Description: "Bitrate"},
+		{SourceParam: "maxrate", TargetParam: "maxrate", Description: "Max bitrate"},
+		{SourceParam: "bufsize", TargetParam: "bufsize", Description: "Buffer size"},
+		{SourceParam: "preset", TargetParam: "", Description: "Vulkan encoders have no preset option"},
 	})
 
 	// libsvtav1 → av1_qsv parameter translations
@@ -250,4 +287,22 @@ func crfToCQ(value string) (string, error) {
 // crfToGlobalQuality converts CRF value to QSV global_quality (approximate).
 func crfToGlobalQuality(value string) (string, error) {
 	return value, nil
+}
+
+// x264TuneToVulkan maps x264's tune names onto the Vulkan encoder's domain.
+// Both encoders call the option "tune" but share none of its values, so an
+// unmapped value would be handed to ffmpeg verbatim and fail at runtime.
+func x264TuneToVulkan(tune string) (string, error) {
+	switch strings.ToLower(tune) {
+	case "film", "animation", "grain", "stillimage":
+		return "hq", nil
+	case "fastdecode":
+		return "default", nil
+	case "zerolatency":
+		return "ull", nil
+	case "default", "hq", "ll", "ull", "lossless":
+		return strings.ToLower(tune), nil
+	default:
+		return "hq", nil
+	}
 }

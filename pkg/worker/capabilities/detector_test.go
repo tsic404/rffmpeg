@@ -269,6 +269,68 @@ func TestConvertEncoders(t *testing.T) {
 	})
 }
 
+// TestConvertEncodersVulkanRequiresGPUDevice pins the C-81 rule for Vulkan
+// Video: the encoder is hardware, so it must not reach the registry without an
+// accessible GPU device. A host with no GPU must never advertise h264_vulkan,
+// otherwise a push may be upgraded to an encoder that cannot open.
+func TestConvertEncodersVulkanRequiresGPUDevice(t *testing.T) {
+	codecs := []CodecInfo{
+		{Name: "libx264", Type: "V", IsHW: false},
+		{Name: "h264_vulkan", Type: "V", IsHW: true},
+	}
+
+	if encoders := convertEncoders(codecs, nil); len(encoders) != 1 || encoders[0].Name != "libx264" {
+		t.Fatalf("convertEncoders() = %+v, want only libx264 when no GPU device is accessible", encoders)
+	}
+
+	devices := []gpu.Device{{Type: gpu.DeviceTypeVAAPI, Accessible: true}}
+	encoders := convertEncoders(codecs, devices)
+	if len(encoders) != 2 {
+		t.Fatalf("convertEncoders() = %+v, want libx264 and h264_vulkan with an accessible GPU", encoders)
+	}
+	if encoders[1].Name != "h264_vulkan" || !encoders[1].IsHW {
+		t.Fatalf("encoder = %+v, want h264_vulkan marked hardware", encoders[1])
+	}
+}
+
+type mockVulkanProber struct {
+	mockFFmpegProber
+	available map[string]bool
+}
+
+func (m *mockVulkanProber) VulkanEncoderSupported(_ context.Context, name string) bool {
+	return m.available[name]
+}
+
+// TestFilterUnprovenVulkan pins C-77/C-81: a listed Vulkan encoder is only
+// registered after the host proves it can actually initialise it. Any
+// accessible GPU is a prerequisite, not proof of Vulkan Video encode support.
+func TestFilterUnprovenVulkan(t *testing.T) {
+	encoders := []protocol.EncoderInfo{
+		{Name: "libx264", Type: "video"},
+		{Name: "h264_vulkan", Type: "video", IsHW: true},
+	}
+	// No prober capability: no proof, no Vulkan encoder.
+	if got := filterUnprovenVulkan(context.Background(), encoders, &mockFFmpegProber{}); len(got) != 1 || got[0].Name != "libx264" {
+		t.Fatalf("without a Vulkan prober got %+v, want only libx264", got)
+	}
+	// The prober cannot initialise the encoder on this host.
+	unavailable := &mockVulkanProber{available: map[string]bool{}}
+	if got := filterUnprovenVulkan(context.Background(), encoders, unavailable); len(got) != 1 || got[0].Name != "libx264" {
+		t.Fatalf("with an unsupported Vulkan encoder got %+v, want only libx264", got)
+	}
+	// The prober proves a one-frame encode works.
+	available := &mockVulkanProber{available: map[string]bool{"h264_vulkan": true}}
+	if got := filterUnprovenVulkan(context.Background(), encoders, available); len(got) != 2 || got[1].Name != "h264_vulkan" {
+		t.Fatalf("with a proven Vulkan encoder got %+v, want libx264 and h264_vulkan", got)
+	}
+	// A prober answering for another encoder must not vouch for this one.
+	other := &mockVulkanProber{available: map[string]bool{"hevc_vulkan": true}}
+	if got := filterUnprovenVulkan(context.Background(), encoders, other); len(got) != 1 {
+		t.Fatalf("a prober for another encoder admitted %+v", got)
+	}
+}
+
 // TestDetector_Detect_NilProbe verifies the fallback path when ffmpegProbe is nil.
 // The returned capabilities should have P0/P1 fields explicitly initialized to empty strings,
 // not cause a nil pointer dereference.

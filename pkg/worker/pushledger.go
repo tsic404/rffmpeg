@@ -267,6 +267,20 @@ func (l *pushLedger) attemptedSince(mark int) bool {
 // local datagram send failure also makes the address unusable unless some
 // other flow already sent media: switching after media was sent would deliver
 // the same product twice, which C-137 forbids.
+// establishedSince reports whether the attempt brought a channel up. Media
+// bytes offered to an address whose channel never came up are not delivery:
+// the switch is still allowed (C-139, C-142).
+func (l *pushLedger) establishedSince(mark int) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, element := range l.elements[mark:] {
+		if element.Result == pushResultConnected {
+			return true
+		}
+	}
+	return false
+}
+
 func (l *pushLedger) usableSince(mark int) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
