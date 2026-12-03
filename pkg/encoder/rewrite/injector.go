@@ -3,6 +3,8 @@ package rewrite
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -133,8 +135,8 @@ func (h *HardwareInjectorImpl) getHardwareParamsForEncoder(enc encoder.EncoderFa
 	case encoder.GPUVendorNVIDIA:
 		// NVIDIA NVENC parameters
 		if device != nil && device.Path != "" {
-			// GPU index (e.g., "0", "1")
-			params["gpu"] = device.Path
+			// -gpu takes the device index, not the /dev/nvidiaN path.
+			params["gpu"] = nvencGPUIndex(device.Path)
 		}
 		// Default NVENC parameters for real-time encoding
 		params["delay"] = "0"
@@ -180,9 +182,34 @@ func (h *HardwareInjectorImpl) getHardwareParamsForEncoder(enc encoder.EncoderFa
 	return params
 }
 
-// SelectDevice selects the best GPU device for an encoder.
+// SelectDevice selects the device proven for the encoder at startup (C-143).
+// An encoder with a proof list may only use those nodes: a proof bound the
+// encoder to the node, so a vendor match on another node is not a substitute.
+// Encoders without a proof list (test fixtures, or capabilities built outside
+// the startup probe) keep the legacy vendor match.
 func (s *DefaultDeviceSelector) SelectDevice(enc encoder.EncoderFamily, hwCaps *HardwareCapabilities) *GPUDevice {
-	if hwCaps == nil || len(hwCaps.GPUDevices) == 0 {
+	if hwCaps == nil {
+		return nil
+	}
+
+	if paths, proven := hwCaps.ProvenDevicePaths[enc]; proven {
+		for _, path := range paths {
+			if path == "" {
+				// The proof is the default node: naming a device would select
+				// a node no probe covered.
+				return nil
+			}
+			for i := range hwCaps.GPUDevices {
+				device := &hwCaps.GPUDevices[i]
+				if device.Path == path && device.Accessible {
+					return device
+				}
+			}
+		}
+		return nil
+	}
+
+	if len(hwCaps.GPUDevices) == 0 {
 		return nil
 	}
 
@@ -229,6 +256,17 @@ func (s *DefaultDeviceSelector) SelectDevice(enc encoder.EncoderFamily, hwCaps *
 	}
 
 	return nil
+}
+
+// nvencGPUIndex converts "/dev/nvidiaN" to the index ffmpeg's -gpu accepts.
+// Any other identifier is passed through unchanged.
+func nvencGPUIndex(path string) string {
+	if index, ok := strings.CutPrefix(path, "/dev/nvidia"); ok {
+		if _, err := strconv.Atoi(index); err == nil {
+			return index
+		}
+	}
+	return path
 }
 
 // HardwareParamMapping represents a mapping of hardware parameters.

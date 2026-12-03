@@ -1,7 +1,13 @@
 package capabilities
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"log"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/tsic404/rffmpeg/pkg/protocol"
@@ -115,23 +121,47 @@ func TestDetector_DetectWithConfig(t *testing.T) {
 	}
 }
 
+// fakeGPUDetector supplies a fixed device list.
+type fakeGPUDetector struct {
+	devices []gpu.Device
+}
+
+func (f fakeGPUDetector) DetectGPUDevices() []gpu.Device { return f.devices }
+
+// fakeEncodeProber proves exactly the encoder@node pairs in passed.
+type fakeEncodeProber struct {
+	passed map[string]bool
+	calls  []string
+}
+
+func (f *fakeEncodeProber) ProbeEncode(_ context.Context, encoderName, node string) error {
+	call := encoderName + "@" + node
+	f.calls = append(f.calls, call)
+	if f.passed[call] {
+		return nil
+	}
+	return errors.New("probe failed")
+}
+
 func TestDetector_DetectWithConfig_ManualOverride(t *testing.T) {
 	probe := &mockFFmpegProber{
 		info: &FFmpegInfo{
-			Version: "ffmpeg version 5.0",
-			Encoders: []CodecInfo{
-				{Name: "libx264", Type: "V", IsHW: false},
-			},
-			Decoders: []CodecInfo{
-				{Name: "h264", Type: "V", IsHW: false},
-			},
+			Version:  "ffmpeg version 5.0",
+			Encoders: []CodecInfo{{Name: "libx264", Type: "V"}},
+			Decoders: []CodecInfo{{Name: "h264", Type: "V"}},
 		},
 	}
+	gpus := fakeGPUDetector{devices: []gpu.Device{
+		{Type: gpu.DeviceTypeNVENC, Path: "/dev/nvidia0", Accessible: true},
+		{Type: gpu.DeviceTypeQSV, Path: "/dev/dri/renderD128", Accessible: true, QSVHealthy: true},
+	}}
+	// Only h264_nvenc is proven; the manual hevc_qsv entry must be dropped.
+	prober := &fakeEncodeProber{passed: map[string]bool{"h264_nvenc" + "@" + "0": true}}
 
-	d := NewDetector(probe)
+	d := NewDetectorWithProbes(probe, gpus, prober)
 	cfg := &Config{
 		AutoDetectCodecs:    false,
-		ManualEncoders:      []string{"h264_nvenc", "hevc_qsv"},
+		ManualEncoders:      []string{"h264_nvenc", "hevc_qsv", "libx264"},
 		ManualDecoders:      []string{"h264_cuvid"},
 		ManualFFmpegVersion: "ffmpeg version 6.0",
 		ManualGPUModel:      "NVIDIA RTX 3080",
@@ -144,9 +174,11 @@ func TestDetector_DetectWithConfig_ManualOverride(t *testing.T) {
 		t.Fatalf("DetectWithConfig() failed: %v", err)
 	}
 
-	// Check manual overrides
 	if len(caps.VideoEncoders) != 2 {
-		t.Errorf("VideoEncoders length = %d, want 2", len(caps.VideoEncoders))
+		t.Fatalf("VideoEncoders = %+v, want h264_nvenc and libx264", caps.VideoEncoders)
+	}
+	if caps.VideoEncoders[0].Name != "h264_nvenc" || caps.VideoEncoders[1].Name != "libx264" {
+		t.Errorf("VideoEncoders = %+v, want h264_nvenc then libx264", caps.VideoEncoders)
 	}
 	if caps.FFmpegVersion != "ffmpeg version 6.0" {
 		t.Errorf("FFmpegVersion = %q, want %q", caps.FFmpegVersion, "ffmpeg version 6.0")
@@ -204,130 +236,182 @@ func TestFilterBlacklisted(t *testing.T) {
 	}
 }
 
-func TestConvertEncoders(t *testing.T) {
+func TestFilterProvenEncoders(t *testing.T) {
 	codecs := []CodecInfo{
-		{Name: "libx264", Type: "V", IsHW: false, Description: "H.264"},
-		{Name: "aac", Type: "A", IsHW: false, Description: "AAC"}, // Audio - should be skipped
-		{Name: "h264_nvenc", Type: "V", IsHW: true, Description: "NVENC"},
+		{Name: "libx264", Type: "V", Description: "H.264"},
+		{Name: "aac", Type: "A"},
+		{Name: "h264_vaapi", Type: "V", IsHW: true, Description: "VAAPI"},
+		{Name: "hevc_vaapi", Type: "V", IsHW: true, Description: "VAAPI"},
 	}
-
-	// Test without GPU devices - hardware encoder should be filtered out
-	t.Run("no_gpu_devices", func(t *testing.T) {
-		encoders := convertEncoders(codecs, nil)
-
-		if len(encoders) != 1 {
-			t.Errorf("convertEncoders() length = %d, want 1 (hardware encoder filtered)", len(encoders))
+	proofs := map[string]encodeProof{
+		"h264_vaapi": {paths: []string{"/dev/dri/renderD128"}},
+	}
+	got := filterProvenEncoders(codecs, proofs)
+	if len(got) != 2 {
+		t.Fatalf("filterProvenEncoders() = %+v, want libx264 and h264_vaapi", got)
+	}
+	if got[0].Name != "libx264" || got[0].IsHW {
+		t.Errorf("got[0] = %+v, want software libx264", got[0])
+	}
+	if got[1].Name != "h264_vaapi" || !got[1].IsHW {
+		t.Errorf("got[1] = %+v, want hardware h264_vaapi", got[1])
+	}
+	for _, enc := range got {
+		if enc.Type != "video" {
+			t.Errorf("encoder type = %q, want video (audio must not leak)", enc.Type)
 		}
-
-		// Check that audio codec is excluded
-		for _, enc := range encoders {
-			if enc.Type != "video" {
-				t.Errorf("encoder type = %q, want %q", enc.Type, "video")
-			}
-		}
-
-		// Check that only software encoder is included
-		for _, enc := range encoders {
-			if enc.IsHW {
-				t.Error("hardware encoder should be filtered out when no GPU device is present")
-			}
-		}
-	})
-
-	// Test with NVIDIA GPU device - hardware encoder should be included
-	t.Run("with_nvidia_gpu", func(t *testing.T) {
-		gpuDevices := []gpu.Device{
-			{Type: gpu.DeviceTypeNVENC, Accessible: true},
-		}
-		encoders := convertEncoders(codecs, gpuDevices)
-
-		if len(encoders) != 2 {
-			t.Errorf("convertEncoders() length = %d, want 2 (hardware encoder included)", len(encoders))
-		}
-
-		// Check HW marking
-		for _, enc := range encoders {
-			if enc.Name == "h264_nvenc" && !enc.IsHW {
-				t.Error("h264_nvenc should be marked as HW")
-			}
-			if enc.Name == "libx264" && enc.IsHW {
-				t.Error("libx264 should not be marked as HW")
-			}
-		}
-	})
-
-	// Test with inaccessible GPU device - hardware encoder should be filtered out
-	t.Run("with_inaccessible_gpu", func(t *testing.T) {
-		gpuDevices := []gpu.Device{
-			{Type: gpu.DeviceTypeNVENC, Accessible: false},
-		}
-		encoders := convertEncoders(codecs, gpuDevices)
-
-		if len(encoders) != 1 {
-			t.Errorf("convertEncoders() length = %d, want 1 (hardware encoder filtered due to inaccessible GPU)", len(encoders))
-		}
-	})
+	}
 }
 
-// TestConvertEncodersVulkanRequiresGPUDevice pins the C-81 rule for Vulkan
-// Video: the encoder is hardware, so it must not reach the registry without an
-// accessible GPU device. A host with no GPU must never advertise h264_vulkan,
-// otherwise a push may be upgraded to an encoder that cannot open.
-func TestConvertEncodersVulkanRequiresGPUDevice(t *testing.T) {
+// TestFilterProvenEncodersVulkanRequiresProof pins C-77: an accessible GPU is
+// not proof; the Vulkan encoder needs its own startup probe result.
+func TestFilterProvenEncodersVulkanRequiresProof(t *testing.T) {
 	codecs := []CodecInfo{
-		{Name: "libx264", Type: "V", IsHW: false},
+		{Name: "libx264", Type: "V"},
 		{Name: "h264_vulkan", Type: "V", IsHW: true},
 	}
-
-	if encoders := convertEncoders(codecs, nil); len(encoders) != 1 || encoders[0].Name != "libx264" {
-		t.Fatalf("convertEncoders() = %+v, want only libx264 when no GPU device is accessible", encoders)
+	if got := filterProvenEncoders(codecs, nil); len(got) != 1 || got[0].Name != "libx264" {
+		t.Fatalf("without a proof got %+v, want only libx264", got)
 	}
-
-	devices := []gpu.Device{{Type: gpu.DeviceTypeVAAPI, Accessible: true}}
-	encoders := convertEncoders(codecs, devices)
-	if len(encoders) != 2 {
-		t.Fatalf("convertEncoders() = %+v, want libx264 and h264_vulkan with an accessible GPU", encoders)
-	}
-	if encoders[1].Name != "h264_vulkan" || !encoders[1].IsHW {
-		t.Fatalf("encoder = %+v, want h264_vulkan marked hardware", encoders[1])
+	got := filterProvenEncoders(codecs, map[string]encodeProof{"h264_vulkan": {paths: []string{""}}})
+	if len(got) != 2 || got[1].Name != "h264_vulkan" || !got[1].IsHW {
+		t.Fatalf("with a default-node proof got %+v, want libx264 and h264_vulkan", got)
 	}
 }
 
-type mockVulkanProber struct {
-	mockFFmpegProber
-	available map[string]bool
+func TestProbeCandidatesVAAPICoversEveryAccessibleDRMNode(t *testing.T) {
+	devices := []gpu.Device{
+		{Type: gpu.DeviceTypeQSV, Path: "/dev/dri/renderD128", Accessible: true, QSVHealthy: false},
+		{Type: gpu.DeviceTypeVAAPI, Path: "/dev/dri/renderD129", Accessible: true},
+		{Type: gpu.DeviceTypeVAAPI, Path: "/dev/dri/card0", Accessible: true},
+		{Type: gpu.DeviceTypeVAAPI, Path: "/dev/dri/card1", Accessible: false},
+	}
+	got := probeCandidates("h264_vaapi", devices)
+	var paths []string
+	for _, candidate := range got {
+		paths = append(paths, candidate.path)
+	}
+	want := []string{"/dev/dri/renderD128", "/dev/dri/renderD129", "/dev/dri/card0"}
+	if !slices.Equal(paths, want) {
+		t.Fatalf("probeCandidates() = %v, want %v", paths, want)
+	}
 }
 
-func (m *mockVulkanProber) VulkanEncoderSupported(_ context.Context, name string) bool {
-	return m.available[name]
+func TestProbeCandidatesQSVRequiresHealthyNode(t *testing.T) {
+	devices := []gpu.Device{
+		{Type: gpu.DeviceTypeQSV, Path: "/dev/dri/renderD128", Accessible: true, QSVHealthy: true},
+		{Type: gpu.DeviceTypeQSV, Path: "/dev/dri/renderD130", Accessible: true, QSVHealthy: false},
+	}
+	got := probeCandidates("h264_qsv", devices)
+	if len(got) != 1 || got[0].node != "/dev/dri/renderD128" {
+		t.Fatalf("probeCandidates(h264_qsv) = %+v, want only the healthy node", got)
+	}
 }
 
-// TestFilterUnprovenVulkan pins C-77/C-81: a listed Vulkan encoder is only
-// registered after the host proves it can actually initialise it. Any
-// accessible GPU is a prerequisite, not proof of Vulkan Video encode support.
-func TestFilterUnprovenVulkan(t *testing.T) {
-	encoders := []protocol.EncoderInfo{
-		{Name: "libx264", Type: "video"},
-		{Name: "h264_vulkan", Type: "video", IsHW: true},
+func TestProbeCandidatesNVENCUsesGPUIndex(t *testing.T) {
+	got := probeCandidates("h264_nvenc", []gpu.Device{
+		{Type: gpu.DeviceTypeNVENC, Path: "/dev/nvidia1", Accessible: true},
+		{Type: gpu.DeviceTypeNVENC, Path: "/dev/nvidiactl", Accessible: true},
+	})
+	if len(got) != 1 || got[0].node != "1" || got[0].path != "/dev/nvidia1" {
+		t.Fatalf("probeCandidates(h264_nvenc) = %+v, want index 1 for /dev/nvidia1", got)
 	}
-	// No prober capability: no proof, no Vulkan encoder.
-	if got := filterUnprovenVulkan(context.Background(), encoders, &mockFFmpegProber{}); len(got) != 1 || got[0].Name != "libx264" {
-		t.Fatalf("without a Vulkan prober got %+v, want only libx264", got)
+}
+
+func TestProbeCandidatesUnselectableEncoderUsesDefaultNode(t *testing.T) {
+	got := probeCandidates("h264_amf", []gpu.Device{{Type: gpu.DeviceTypeAMF, Path: "/dev/dri/renderD128", Accessible: true}})
+	if len(got) != 1 || got[0].path != "" || got[0].node != "" {
+		t.Fatalf("probeCandidates(h264_amf) = %+v, want the default node", got)
 	}
-	// The prober cannot initialise the encoder on this host.
-	unavailable := &mockVulkanProber{available: map[string]bool{}}
-	if got := filterUnprovenVulkan(context.Background(), encoders, unavailable); len(got) != 1 || got[0].Name != "libx264" {
-		t.Fatalf("with an unsupported Vulkan encoder got %+v, want only libx264", got)
+}
+
+func TestProbeEncodersOrdersAndBindsProof(t *testing.T) {
+	prober := &fakeEncodeProber{passed: map[string]bool{"h264_vaapi" + "@" + "/dev/dri/renderD129": true}}
+	devices := []gpu.Device{
+		{Type: gpu.DeviceTypeVAAPI, Path: "/dev/dri/renderD129", Accessible: true},
+		{Type: gpu.DeviceTypeVAAPI, Path: "/dev/dri/renderD128", Accessible: true},
 	}
-	// The prober proves a one-frame encode works.
-	available := &mockVulkanProber{available: map[string]bool{"h264_vulkan": true}}
-	if got := filterUnprovenVulkan(context.Background(), encoders, available); len(got) != 2 || got[1].Name != "h264_vulkan" {
-		t.Fatalf("with a proven Vulkan encoder got %+v, want libx264 and h264_vulkan", got)
+	proofs := probeEncoders(context.Background(), prober, []string{"h264_vaapi"}, devices, nil)
+
+	wantCalls := []string{"h264_vaapi@/dev/dri/renderD128", "h264_vaapi@/dev/dri/renderD129"}
+	if !slices.Equal(prober.calls, wantCalls) {
+		t.Errorf("probe calls = %v, want byte-ascending %v", prober.calls, wantCalls)
 	}
-	// A prober answering for another encoder must not vouch for this one.
-	other := &mockVulkanProber{available: map[string]bool{"hevc_vulkan": true}}
-	if got := filterUnprovenVulkan(context.Background(), encoders, other); len(got) != 1 {
-		t.Fatalf("a prober for another encoder admitted %+v", got)
+	if !slices.Equal(proofs["h264_vaapi"].paths, []string{"/dev/dri/renderD129"}) {
+		t.Errorf("proof = %v, want only the passed node", proofs["h264_vaapi"].paths)
+	}
+}
+
+func TestProbeEncodersPrioritizesConfiguredEncoder(t *testing.T) {
+	prober := &fakeEncodeProber{passed: map[string]bool{}}
+	devices := []gpu.Device{
+		{Type: gpu.DeviceTypeVAAPI, Path: "/dev/dri/renderD128", Accessible: true},
+		{Type: gpu.DeviceTypeNVENC, Path: "/dev/nvidia0", Accessible: true},
+	}
+	probeEncoders(context.Background(), prober, []string{"h264_vaapi", "h264_nvenc"}, devices, []string{"h264_nvenc"})
+	if len(prober.calls) == 0 || !strings.HasPrefix(prober.calls[0], "h264_nvenc@") {
+		t.Fatalf("first probe = %v, want the higher-priority h264_nvenc", prober.calls)
+	}
+}
+
+func TestProbeEncodersExpiredBudgetStartsNothing(t *testing.T) {
+	prober := &fakeEncodeProber{passed: map[string]bool{"h264_vaapi" + "@" + "/dev/dri/renderD128": true}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	proofs := probeEncoders(ctx, prober, []string{"h264_vaapi"}, []gpu.Device{
+		{Type: gpu.DeviceTypeVAAPI, Path: "/dev/dri/renderD128", Accessible: true},
+	}, nil)
+	if len(prober.calls) != 0 {
+		t.Errorf("expired budget started probes: %v", prober.calls)
+	}
+	if len(proofs) != 0 {
+		t.Errorf("expired budget produced proofs: %v", proofs)
+	}
+}
+
+func TestProbeEncodersLogsEveryEvent(t *testing.T) {
+	var buf bytes.Buffer
+	previousWriter, previousFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(previousWriter)
+		log.SetFlags(previousFlags)
+	}()
+
+	prober := &fakeEncodeProber{passed: map[string]bool{"h264_vaapi" + "@" + "/dev/dri/renderD128": true}}
+	probeEncoders(context.Background(), prober, []string{"h264_vaapi"}, []gpu.Device{
+		{Type: gpu.DeviceTypeVAAPI, Path: "/dev/dri/renderD128", Accessible: true},
+	}, nil)
+
+	text := buf.String()
+	for _, want := range []string{
+		"event=stage_start", "event=combo_start", "event=combo_result",
+		"result=passed", "event=stage_end",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("probe log missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestProbeResultClassification(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		timedOut bool
+		want     string
+	}{
+		{"passed", nil, false, "passed"},
+		{"failed", fmt.Errorf("boom"), false, "failed"},
+		{"timeout", context.DeadlineExceeded, true, "timeout"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := probeResult(tt.err, tt.timedOut); got != tt.want {
+				t.Errorf("probeResult(%v, %v) = %q, want %q", tt.err, tt.timedOut, got, tt.want)
+			}
+		})
 	}
 }
 
@@ -447,5 +531,76 @@ func TestConvertDecoders(t *testing.T) {
 
 	if len(decoders) != 2 {
 		t.Errorf("convertDecoders() length = %d, want 2 (video only)", len(decoders))
+	}
+}
+
+// TestDetector_Detect_ReportsOnlyProvenVAAPINode is the multi-GPU regression:
+// the Intel node (typed QSV, MFX unhealthy) can VAAPI-encode while the AMD node
+// cannot. The report must carry h264_vaapi bound to the Intel path only.
+func TestDetector_Detect_ReportsOnlyProvenVAAPINode(t *testing.T) {
+	probe := &mockFFmpegProber{info: &FFmpegInfo{
+		Version: "ffmpeg version n9",
+		Encoders: []CodecInfo{
+			{Name: "libx264", Type: "V"},
+			{Name: "h264_vaapi", Type: "V", IsHW: true},
+		},
+		Decoders: []CodecInfo{{Name: "h264", Type: "V"}},
+	}}
+	gpus := fakeGPUDetector{devices: []gpu.Device{
+		{Type: gpu.DeviceTypeQSV, Path: "/dev/dri/renderD128", Vendor: "Intel", Accessible: true, QSVHealthy: false},
+		{Type: gpu.DeviceTypeVAAPI, Path: "/dev/dri/renderD129", Vendor: "AMD", Accessible: true},
+	}}
+	prober := &fakeEncodeProber{passed: map[string]bool{
+		"h264_vaapi" + "@" + "/dev/dri/renderD128": true,
+	}}
+	d := NewDetectorWithProbes(probe, gpus, prober)
+
+	caps, err := d.DetectWithConfig(context.Background(), &Config{
+		AutoDetectCodecs: true,
+		AutoDetectGPU:    true,
+		MaxConcurrent:    1,
+	})
+	if err != nil {
+		t.Fatalf("DetectWithConfig() failed: %v", err)
+	}
+
+	var names []string
+	for _, enc := range caps.VideoEncoders {
+		names = append(names, enc.Name)
+	}
+	if !slices.Equal(names, []string{"libx264", "h264_vaapi"}) {
+		t.Fatalf("VideoEncoders = %v, want libx264 and h264_vaapi", names)
+	}
+	if !slices.Equal(caps.EncoderDevices["h264_vaapi"], []string{"/dev/dri/renderD128"}) {
+		t.Errorf("EncoderDevices[h264_vaapi] = %v, want only the proven Intel node",
+			caps.EncoderDevices["h264_vaapi"])
+	}
+	if len(prober.calls) != 2 {
+		t.Errorf("probe calls = %v, want both accessible nodes tried", prober.calls)
+	}
+}
+
+// TestDetector_Detect_DropsUnprovenHardware pins that no proof means no report:
+// a node being accessible is not an availability fact.
+func TestDetector_Detect_DropsUnprovenHardware(t *testing.T) {
+	probe := &mockFFmpegProber{info: &FFmpegInfo{
+		Version:  "ffmpeg version n9",
+		Encoders: []CodecInfo{{Name: "libx264", Type: "V"}, {Name: "h264_vaapi", Type: "V", IsHW: true}},
+		Decoders: []CodecInfo{{Name: "h264", Type: "V"}},
+	}}
+	gpus := fakeGPUDetector{devices: []gpu.Device{
+		{Type: gpu.DeviceTypeVAAPI, Path: "/dev/dri/renderD129", Accessible: true},
+	}}
+	prober := &fakeEncodeProber{passed: map[string]bool{}}
+	d := NewDetectorWithProbes(probe, gpus, prober)
+
+	caps, err := d.DetectWithConfig(context.Background(), &Config{AutoDetectCodecs: true, MaxConcurrent: 1})
+	if err != nil {
+		t.Fatalf("DetectWithConfig() failed: %v", err)
+	}
+	for _, enc := range caps.VideoEncoders {
+		if enc.Name == "h264_vaapi" {
+			t.Fatalf("unproven h264_vaapi was reported: %+v", caps.VideoEncoders)
+		}
 	}
 }

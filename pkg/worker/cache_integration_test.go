@@ -2,7 +2,9 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -55,9 +57,13 @@ func newMockJobServer() *mockJobServer {
 		switch {
 		case r.Method == http.MethodPatch:
 			atomic.AddInt32(&m.updateCount, 1)
-			body := make([]byte, r.ContentLength)
-			r.Body.Read(body)
-			m.lastUpdateBody = body
+			body, _ := io.ReadAll(r.Body)
+			// A late stderr-chunk PATCH must not masquerade as the terminal
+			// update tests read; only status-bearing bodies replace it.
+			var update protocol.JobUpdateRequest
+			if err := json.Unmarshal(body, &update); err == nil && update.Status != "" {
+				m.lastUpdateBody = body
+			}
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte(`{"message":"ok"}`))
 		case r.Method == http.MethodPost && len(path) > 6 && path[len(path)-7:] == "/output":

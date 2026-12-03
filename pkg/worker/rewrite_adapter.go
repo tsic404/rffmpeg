@@ -145,6 +145,15 @@ func (a *RewriteAdapter) convertCapabilities(caps *protocol.WorkerCapabilities) 
 		})
 	}
 
+	// Proven device paths are copied verbatim: the selector uses them to pick
+	// only nodes the startup probe proved (C-143).
+	if len(caps.EncoderDevices) > 0 {
+		hwCaps.ProvenDevicePaths = make(map[encoder.EncoderFamily][]string, len(caps.EncoderDevices))
+		for name, paths := range caps.EncoderDevices {
+			hwCaps.ProvenDevicePaths[encoder.EncoderFamily(name)] = paths
+		}
+	}
+
 	// Apply encoder priority from caps
 	if len(caps.EncoderPriority) > 0 {
 		hwCaps.EncoderPriority = make([]rewrite.EncoderPriorityEntry, 0)

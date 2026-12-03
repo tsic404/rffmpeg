@@ -160,7 +160,7 @@ func (c *ScenarioClassifierImpl) GetScenarioInfo(scenario ScenarioType) Scenario
 			Type:                scenario,
 			Description:         "Pass through unchanged",
 			RequiresTranslation: false,
-			RequiresHWInjection: false,
+			RequiresHWInjection: true,
 			IsError:             false,
 			RecommendedAction:   "Encoder is supported locally, pass parameters through unchanged",
 		}

@@ -117,6 +117,12 @@ type HardwareCapabilities struct {
 
 	// EncoderBlacklist contains encoders that should never be used.
 	EncoderBlacklist []encoder.EncoderFamily `json:"encoder_blacklist,omitempty"`
+
+	// ProvenDevicePaths maps a hardware encoder to the device paths where its
+	// startup encode probe actually encoded (C-143/C-144), byte-ascending. A
+	// "" entry means the proof is ffmpeg's default node: no device parameter
+	// may be injected, and no other node may substitute.
+	ProvenDevicePaths map[encoder.EncoderFamily][]string `json:"proven_device_paths,omitempty"`
 }
 
 // GPUDevice represents a detected GPU device.

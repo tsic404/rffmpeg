@@ -16,6 +16,7 @@ import (
 	"github.com/tsic404/rffmpeg/pkg/protocol"
 	"github.com/tsic404/rffmpeg/pkg/worker"
 	"github.com/tsic404/rffmpeg/pkg/worker/capabilities"
+	"github.com/tsic404/rffmpeg/pkg/worker/gpu"
 	"github.com/tsic404/rffmpeg/pkg/worker/workerconfig"
 )
 
@@ -319,8 +320,11 @@ func detectCapabilities(ctx context.Context, cfg *workerconfig.Config) (*protoco
 	// Create FFmpeg probe
 	probe := worker.NewFFmpegProbe(cfg.FFmpegPath)
 
-	// Create capability detector
-	detector := capabilities.NewDetector(&ffmpegProbeAdapter{probe})
+	// Create capability detector. The same ffmpeg probe backs the startup
+	// encode probe: a hardware encoder is reported only for nodes it actually
+	// encoded on (C-144).
+	adapter := &ffmpegProbeAdapter{probe}
+	detector := capabilities.NewDetectorWithProbes(adapter, gpu.NewDetector(), adapter)
 
 	// Convert config
 	capsCfg := &capabilities.Config{
@@ -347,7 +351,16 @@ func getDefaultCapabilities(cfg *workerconfig.Config) *protocol.WorkerCapabiliti
 	}
 
 	if !cfg.AutoDetectCodecs {
-		caps.Encoders = cfg.ManualEncoders
+		// No ffmpeg probe means no startup proof: a manual hardware encoder
+		// cannot be reported (C-77/C-81). Software entries stay usable.
+		for _, name := range cfg.ManualEncoders {
+			if capabilities.IsHardwareEncoderName(name) {
+				log.Printf("Warning: manual hardware encoder %s has no startup proof; not reporting it", name)
+				continue
+			}
+			caps.Encoders = append(caps.Encoders, name)
+			caps.VideoEncoders = append(caps.VideoEncoders, protocol.EncoderInfo{Name: name, Type: "video"})
+		}
 		caps.Decoders = cfg.ManualDecoders
 		caps.FFmpegVersion = cfg.ManualFFmpegVersion
 	}
@@ -388,17 +401,15 @@ func logCapabilities(caps *protocol.WorkerCapabilities) {
 	}
 }
 
-// ffmpegProbeAdapter adapts FFmpegProbe to capabilities.FFmpegProber interface.
-// The Vulkan capability check is part of the interface the detector uses, so
-// the adapter must forward it: a named field does not promote the method.
+// ffmpegProbeAdapter adapts FFmpegProbe to the capabilities probe interfaces.
 type ffmpegProbeAdapter struct {
 	probe *worker.FFmpegProbe
 }
 
-var _ capabilities.VulkanEncoderProber = (*ffmpegProbeAdapter)(nil)
+var _ capabilities.EncodeProber = (*ffmpegProbeAdapter)(nil)
 
-func (a *ffmpegProbeAdapter) VulkanEncoderSupported(ctx context.Context, name string) bool {
-	return a.probe.VulkanEncoderSupported(ctx, name)
+func (a *ffmpegProbeAdapter) ProbeEncode(ctx context.Context, encoderName, node string) error {
+	return a.probe.ProbeEncode(ctx, encoderName, node)
 }
 
 func (a *ffmpegProbeAdapter) Probe(ctx context.Context) (*capabilities.FFmpegInfo, error) {

@@ -2,11 +2,15 @@ package worker
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -289,18 +293,74 @@ func parseCodecOutput(output string) []CodecInfo {
 	return codecs
 }
 
-// VulkanEncoderSupported reports whether this build can actually initialise
-// the named Vulkan encoder against the host's Vulkan device. ffmpeg lists every
-// compiled Vulkan encoder even when the driver exposes no Vulkan Video encode
-// support, so a one-frame encode is the only reliable capability fact
-// (C-77/C-81).
-func (p *FFmpegProbe) VulkanEncoderSupported(ctx context.Context, name string) bool {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, p.ffmpegPath, "-hide_banner", "-v", "error",
-		"-init_hw_device", "vulkan", "-f", "lavfi", "-i", "nullsrc=s=64x64:d=0.1",
-		"-frames:v", "1", "-c:v", name, "-f", "null", "-")
-	return cmd.Run() == nil
+// ProbeEncode runs the C-144 startup probe: a short local synthetic encode
+// with encoderName against node. node is the identifier ffmpeg accepts for
+// that encoder's device selection: a device path for VAAPI/QSV, a GPU index
+// for NVENC, or "" for the default node. Only a successful exit after at
+// least one encoded frame is proof.
+func (p *FFmpegProbe) ProbeEncode(ctx context.Context, encoderName, node string) error {
+	args := []string{"-hide_banner", "-v", "error", "-nostats", "-progress", "pipe:1"}
+	// -gpu and -qsv_device are encoder/device options: ffmpeg treats an option
+	// before the input as an input option and rejects them there. They are
+	// placed after -c:v, where the job injector also puts them.
+	var encoderArgs []string
+	switch {
+	case strings.HasSuffix(encoderName, "_vulkan"):
+		args = append(args, "-init_hw_device", "vulkan")
+	case strings.HasSuffix(encoderName, "_vaapi"):
+		if node != "" {
+			args = append(args, "-vaapi_device", node)
+		}
+	case strings.HasSuffix(encoderName, "_qsv"):
+		if node != "" {
+			args = append(args, "-init_hw_device", "qsv=hw,child_device="+node)
+			encoderArgs = append(encoderArgs, "-qsv_device", node)
+		}
+	case strings.HasSuffix(encoderName, "_nvenc"):
+		if node != "" {
+			encoderArgs = append(encoderArgs, "-gpu", node)
+		}
+	}
+	args = append(args,
+		"-f", "lavfi", "-i", "nullsrc=s=320x240:r=30:d=0.2",
+		"-frames:v", "1",
+		"-c:v", encoderName)
+	if strings.HasSuffix(encoderName, "_vaapi") {
+		// A VAAPI encoder takes hardware surfaces; software input frames must
+		// be converted and uploaded. Without this the probe (and the job)
+		// fails with "Impossible to convert between the formats" even on a
+		// node that can encode.
+		args = append(args, "-vf", "format=nv12,hwupload")
+	}
+	args = append(args, encoderArgs...)
+	args = append(args, "-f", "null", "-")
+
+	var stdout bytes.Buffer
+	cmd := exec.CommandContext(ctx, p.ffmpegPath, args...)
+	cmd.Stdout = &stdout
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	if !progressEncodedFrame(stdout.String()) {
+		return errors.New("encoder produced no frame")
+	}
+	return nil
+}
+
+// progressEncodedFrame reports whether ffmpeg's -progress stream counted at
+// least one encoded frame.
+func progressEncodedFrame(progress string) bool {
+	for _, line := range strings.Split(progress, "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok || key != "frame" {
+			continue
+		}
+		if n, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && n >= 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // isHardwareCodec checks if a codec name indicates hardware acceleration

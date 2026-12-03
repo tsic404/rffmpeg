@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
@@ -90,7 +91,10 @@ func (d *Detector) detectLinux() []Device {
 	return devices
 }
 
-// detectVAAPI detects VAAPI/QSV devices (/dev/dri/renderD*).
+// detectVAAPI detects VAAPI/QSV candidate nodes: DRM render nodes and primary
+// device nodes. Both are valid device identifiers for VAAPI; whether a node
+// can actually encode is decided by the startup encode probe, never by the
+// node label.
 func (d *Detector) detectVAAPI() []Device {
 	devices := []Device{}
 
@@ -100,14 +104,22 @@ func (d *Detector) detectVAAPI() []Device {
 		return devices
 	}
 
-	// Find renderD* devices
-	renderPattern := filepath.Join(driDir, "renderD*")
-	renderDevices, err := filepath.Glob(renderPattern)
-	if err != nil || len(renderDevices) == 0 {
+	// Find renderD* and card* devices. Linux registers both for the same GPU;
+	// either can be passed to ffmpeg as a device path.
+	nodePaths := []string{}
+	for _, pattern := range []string{"renderD*", "card*"} {
+		matches, err := filepath.Glob(filepath.Join(driDir, pattern))
+		if err != nil {
+			continue
+		}
+		nodePaths = append(nodePaths, matches...)
+	}
+	if len(nodePaths) == 0 {
 		return devices
 	}
+	sort.Strings(nodePaths)
 
-	for _, devPath := range renderDevices {
+	for _, devPath := range nodePaths {
 		device := Device{
 			Type:       DeviceTypeVAAPI,
 			Path:       devPath,
