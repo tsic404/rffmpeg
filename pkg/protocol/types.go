@@ -195,6 +195,12 @@ type WorkerCapabilities struct {
 	EncoderPriority  []string        `json:"encoder_priority,omitempty"`  // User-defined encoder priority order
 	EncoderBlacklist []string        `json:"encoder_blacklist,omitempty"` // Encoders to never use
 
+	// EncoderDevices is request-side metadata: for each hardware encoder, the
+	// device paths whose startup encode probe actually encoded (C-143/C-144).
+	// A "" entry means the encoder's ffmpeg default node. It is never returned
+	// in a worker response.
+	EncoderDevices map[string][]string `json:"encoder_devices,omitempty"`
+
 	// P0/P1 raw text outputs for info flags
 	Hwaccels string `json:"hwaccels,omitempty"` // Raw text from ffmpeg -hwaccels
 	Codecs   string `json:"codecs,omitempty"`   // Raw text from ffmpeg -codecs

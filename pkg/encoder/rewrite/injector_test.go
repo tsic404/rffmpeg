@@ -258,3 +258,54 @@ func TestDefaultDeviceSelector_SelectDevice(t *testing.T) {
 		})
 	}
 }
+
+// TestDefaultDeviceSelectorUsesProvenPath pins C-143: a job may only use a
+// node the startup probe proved for that encoder, even when another accessible
+// node matches the vendor.
+func TestDefaultDeviceSelectorUsesProvenPath(t *testing.T) {
+	selector := &DefaultDeviceSelector{}
+	caps := &HardwareCapabilities{
+		GPUDevices: []GPUDevice{
+			{Type: "vaapi", Path: "/dev/dri/renderD129", Vendor: "AMD", Accessible: true},
+			{Type: "qsv", Path: "/dev/dri/renderD128", Vendor: "Intel", Accessible: true, QSVHealthy: false},
+		},
+		ProvenDevicePaths: map[encoder.EncoderFamily][]string{
+			encoder.EncoderH264VAAPI: {"/dev/dri/renderD128"},
+		},
+	}
+
+	got := selector.SelectDevice(encoder.EncoderH264VAAPI, caps)
+	if got == nil || got.Path != "/dev/dri/renderD128" {
+		t.Fatalf("SelectDevice() = %+v, want the proven Intel node", got)
+	}
+
+	// A default-node proof means no device parameter at all, even though an
+	// accessible device exists: naming it would select an unproven node.
+	caps.ProvenDevicePaths[encoder.EncoderH264VAAPI] = []string{""}
+	if got := selector.SelectDevice(encoder.EncoderH264VAAPI, caps); got != nil {
+		t.Fatalf("SelectDevice() = %+v, want nil for a default-node proof", got)
+	}
+}
+
+// TestHardwareInjectorUsesProvenVAAPIPath pins that the injected -vaapi_device
+// is the proven node, not the first accessible AMD node.
+func TestHardwareInjectorUsesProvenVAAPIPath(t *testing.T) {
+	injector := NewHardwareInjector()
+	caps := &HardwareCapabilities{
+		GPUDevices: []GPUDevice{
+			{Type: "vaapi", Path: "/dev/dri/renderD129", Vendor: "AMD", Accessible: true},
+			{Type: "qsv", Path: "/dev/dri/renderD128", Vendor: "Intel", Accessible: true},
+		},
+		ProvenDevicePaths: map[encoder.EncoderFamily][]string{
+			encoder.EncoderH264VAAPI: {"/dev/dri/renderD128"},
+		},
+	}
+
+	result, err := injector.Inject(context.Background(), encoder.EncoderH264VAAPI, map[string]string{}, caps)
+	if err != nil {
+		t.Fatalf("Inject() failed: %v", err)
+	}
+	if got := result.InjectedParams["vaapi_device"]; got != "/dev/dri/renderD128" {
+		t.Errorf("injected vaapi_device = %q, want the proven node", got)
+	}
+}

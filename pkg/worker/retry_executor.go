@@ -5,26 +5,24 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/tsic404/rffmpeg/pkg/encoder"
 	"github.com/tsic404/rffmpeg/pkg/encoder/rewrite"
 )
 
-// RetryStage represents the current stage of retry execution.
+// RetryStage represents the stage of execution C-146 permits.
 type RetryStage int
 
 const (
-	// RetryStageInitial indicates the initial execution attempt.
+	// RetryStageInitial is the first (and possibly only) execution of a claim.
 	RetryStageInitial RetryStage = iota
-	// RetryStageHardwarePruned indicates retry with hardware-specific params removed.
-	RetryStageHardwarePruned
-	// RetryStageAdvancedPruned indicates retry with advanced encoding params removed.
-	RetryStageAdvancedPruned
-	// RetryStageSoftwareFallback indicates fallback to software encoder.
-	RetryStageSoftwareFallback
-	// RetryStageExhausted indicates all retry attempts exhausted.
+	// RetryStageEncodingRetry is the single encoding retry a claim may run.
+	RetryStageEncodingRetry
+	// RetryStageExhausted means no further retry is allowed.
 	RetryStageExhausted
 )
 
@@ -33,12 +31,8 @@ func (s RetryStage) String() string {
 	switch s {
 	case RetryStageInitial:
 		return "initial"
-	case RetryStageHardwarePruned:
-		return "hardware_pruned"
-	case RetryStageAdvancedPruned:
-		return "advanced_pruned"
-	case RetryStageSoftwareFallback:
-		return "software_fallback"
+	case RetryStageEncodingRetry:
+		return "encoding_retry"
 	case RetryStageExhausted:
 		return "exhausted"
 	default:
@@ -51,14 +45,10 @@ func (s RetryStage) Description() string {
 	switch s {
 	case RetryStageInitial:
 		return "Initial execution attempt"
-	case RetryStageHardwarePruned:
-		return "Retry with hardware-specific parameters removed"
-	case RetryStageAdvancedPruned:
-		return "Retry with advanced encoding parameters removed"
-	case RetryStageSoftwareFallback:
-		return "Fallback to software encoder"
+	case RetryStageEncodingRetry:
+		return "Encoding retry after the initial attempt failed"
 	case RetryStageExhausted:
-		return "All retry attempts exhausted"
+		return "No further retry permitted for this claim"
 	default:
 		return "Unknown stage"
 	}
@@ -78,7 +68,8 @@ type RetryConfig struct {
 	// MaxInterval is the maximum retry interval when using exponential backoff.
 	MaxInterval time.Duration `json:"max_interval" yaml:"max_interval"`
 
-	// EnableSoftwareFallback enables fallback to software encoder after all retries fail.
+	// EnableSoftwareFallback allows the single encoding retry to land on a
+	// software encoder; hardware candidates are always eligible.
 	EnableSoftwareFallback bool `json:"enable_software_fallback" yaml:"enable_software_fallback"`
 }
 
@@ -195,6 +186,15 @@ type executionHooks struct {
 	End func(result ExecResult) (stop bool, reason string)
 }
 
+// attemptObserver receives one begin/end pair per launched ffmpeg process and
+// the fallback notification between attempts (C-145/C-146). Implementations are
+// per job; the worker uses it to write the [rffmpeg] attempt lines.
+type attemptObserver interface {
+	Start(stage string, encodingRetry bool, args []string)
+	End(stage string, result ExecResult)
+	Fallback(from, to string)
+}
+
 // RetryExecutor wraps an Executor with automatic retry and fallback logic.
 type RetryExecutor struct {
 	// executor is the underlying ffmpeg executor.
@@ -274,368 +274,255 @@ func (e *RetryExecutor) extractEncoder(args []string) string {
 // onAttemptStart, when non-nil, is called once before each attempt launches
 // ffmpeg, so callers can re-base state that is scoped to one ffmpeg process
 // (the progress parser's ETA baseline and speed EWMA).
+// ExecuteWithRetry executes an ffmpeg command with the single encoding retry
+// C-146 permits. The public wrapper treats the encoder as user-selected: a
+// failure that does not confirm unavailability keeps it.
 func (e *RetryExecutor) ExecuteWithRetry(ctx context.Context, args []string, outputPath string, networkOutput bool, stdoutHandler StdoutHandler, stderrHandler StderrHandler, onAttemptStart func()) *RetryResult {
-	return e.executeWithRetryHooks(ctx, args, outputPath, networkOutput, stdoutHandler, stderrHandler, onAttemptStart, nil)
+	return e.executeWithRetryHooks(ctx, args, outputPath, networkOutput, stdoutHandler, stderrHandler, onAttemptStart, nil, false, nil, false, nil)
 }
 
 // executeWithRetryHooks is ExecuteWithRetry with the caller's per-execution
-// evidence hooks. A push attempt uses it so every retry and the final software
-// fallback record their own control session and media flows (C-134), and so a
-// retry cannot re-deliver media that has already been sent (C-137).
-func (e *RetryExecutor) executeWithRetryHooks(ctx context.Context, args []string, outputPath string, networkOutput bool, stdoutHandler StdoutHandler, stderrHandler StderrHandler, onAttemptStart func(), hooks *executionHooks) *RetryResult {
+// evidence hooks. A push attempt uses it so every retry records its own
+// control session and media flows (C-134), and so a retry cannot re-deliver
+// media that has already been sent (C-137).
+//
+// prior, when non-nil, describes the attempt the caller already ran for this
+// claim (the worker executes the first attempt itself). The executor then
+// launches at most one additional ffmpeg process, marked as the encoding retry;
+// it never repeats the failed command. A nil prior means the executor owns the
+// first attempt too (standalone ExecuteWithRetry).
+//
+// encoderAutoSelected reports whether the encoder was chosen by the worker
+// rather than the user; userDeviceParam reports whether the request itself
+// names a hardware device (C-146 forbids rewriting it).
+func (e *RetryExecutor) executeWithRetryHooks(ctx context.Context, args []string, outputPath string, networkOutput bool, stdoutHandler StdoutHandler, stderrHandler StderrHandler, onAttemptStart func(), hooks *executionHooks, encoderAutoSelected bool, observer attemptObserver, userDeviceParam bool, prior *priorAttempt) *RetryResult {
 	result := &RetryResult{
 		AuditTrail:    make([]RetryAuditEntry, 0),
 		FinalStage:    RetryStageInitial,
 		TotalAttempts: 0,
 		Success:       false,
 	}
-	// stoppedByEvidence records a retry the caller vetoed because media had
-	// already been delivered; the result carries it so the caller can fail the
-	// job as FFMPEG_ERROR instead of reporting a retry that never ran.
-	var stoppedByEvidence string
-	// beginError records a channel the caller could not prepare. The execution
-	// it belonged to never ran.
-	var beginError error
 
-	// Track the original encoder
-	originalEncoder := e.extractEncoder(args)
-	result.OriginalEncoder = originalEncoder
+	currentArgs := append([]string(nil), args...)
+	currentEncoder := e.extractEncoder(args)
+	result.OriginalEncoder = currentEncoder
 
-	// The user-selected encoder is tracked as a local variable instead of on
-	// the shared fallback: ExecuteWithRetry runs per job, and a shared field
-	// let one concurrent job's registration leak into another's fallback
-	// decisions.
-
-	// Track current arguments and stage
-	currentArgs := make([]string, len(args))
-	copy(currentArgs, args)
 	stage := RetryStageInitial
+	attemptNo := 1
+	var intercepted *InterceptedResult
+	var execResult ExecResult
 
-	// Track the encoder being used and whether it was user-selected
-	currentEncoder := originalEncoder
-	isUserSelected := true // Initial encoder is always user-selected (or unspecified)
-
-	for attempt := 1; attempt <= e.config.MaxRetries; attempt++ {
-		// Check context cancellation
-		if ctx.Err() != nil {
-			log.Printf("Retry executor cancelled at attempt %d", attempt)
-			break
+	if prior != nil {
+		// The caller already ran and recorded this attempt. Use its outcome to
+		// decide whether the single retry is allowed; do not repeat it.
+		attemptNo = prior.attempts
+		if attemptNo < 1 {
+			attemptNo = 1
 		}
-
-		// Record attempt start
-		attemptStart := time.Now()
-		stage = e.determineStage(attempt)
-
-		// This attempt runs a fresh ffmpeg process: announce it before any of
-		// its stderr reaches the caller's handler.
-		if onAttemptStart != nil {
-			onAttemptStart()
+		result.TotalAttempts = attemptNo
+		intercepted = prior.intercepted
+		execResult = prior.result
+	} else if ctx.Err() != nil {
+		// An already-cancelled claim starts no process (C-146).
+		finalize(result, RetryStageExhausted, false, ExecResult{}, nil, currentEncoder)
+		return result
+	} else {
+		out := e.runAttempt(ctx, currentArgs, stage, attemptNo, currentEncoder, outputPath, networkOutput, stdoutHandler, stderrHandler, onAttemptStart, hooks, observer, false)
+		if out.beginErr != nil {
+			result.BeginError = out.beginErr
+			result.FinalStage = stage
+			return result
 		}
-		attemptArgs := currentArgs
-		attemptCtx := ctx
-		if hooks != nil && hooks.Begin != nil {
-			replacedArgs, env, err := hooks.Begin(stage.String(), attempt, attemptArgs)
-			if err != nil {
-				beginError = err
-				result.FinalStage = stage
-				break
-			}
-			attemptArgs = replacedArgs
-			// The caller's environment describes this execution's channel, so
-			// it replaces (not extends) the job-wide retry environment.
-			attemptCtx = WithExecEnv(ctx, env)
+		if out.stopped != "" {
+			result.StoppedByEvidence = out.stopped
+			finalize(result, stage, false, out.result, out.intercepted, currentEncoder)
+			return result
 		}
-
-		clearStaleOutput(outputPath, networkOutput)
-
-		// Execute
-		var execResult ExecResult
-		if stderrHandler != nil {
-			execResult = e.executor.ExecuteWithHandlers(attemptCtx, attemptArgs, stdoutHandler, stderrHandler)
-		} else if stdoutHandler != nil {
-			execResult = e.executor.ExecuteWithHandlers(attemptCtx, attemptArgs, stdoutHandler, nil)
-		} else {
-			execResult = e.executor.Execute(attemptCtx, attemptArgs)
-		}
-		result.TotalAttempts = attempt
-		if hooks != nil && hooks.End != nil {
-			if stop, reason := hooks.End(execResult); stop {
-				stoppedByEvidence = reason
-				log.Printf("Stopping retries: %s", reason)
-				result.FinalResult = execResult
-				result.FinalStage = stage
-				break
-			}
-		}
-
-		// Intercept and analyze — also detect silent hardware→software fallback
-		intercepted := e.interceptor.InterceptWithEncoder(ctx, execResult, currentEncoder)
-		if intercepted.IsSuccess {
-			// Validate output file: FFmpeg may exit 0 but produce 0-byte output
-			// (e.g., unknown codec falls back to a64multi, MP4 mux fails silently).
-			// Skip for network outputs and "-" (stdout) — no local file is produced.
-			if !networkOutput && outputPath != "" && outputPath != "-" {
-				if info, err := os.Stat(outputPath); err != nil {
-					log.Printf("Output file not accessible after exit code 0: %s: %v", outputPath, err)
-					intercepted.IsSuccess = false
-					intercepted.FFmpegError = &FFmpegError{
-						Type:      ErrorTypeOutputEmpty,
-						Message:   fmt.Sprintf("output file not found: %s", outputPath),
-						ExitCode:  execResult.ExitCode,
-						Stderr:    execResult.Stderr,
-						Timestamp: time.Now(),
-					}
-				} else if info.Size() == 0 {
-					log.Printf("Output file is 0 bytes after exit code 0: %s", outputPath)
-					intercepted.IsSuccess = false
-					intercepted.FFmpegError = &FFmpegError{
-						Type:      ErrorTypeOutputEmpty,
-						Message:   fmt.Sprintf("output file is empty (0 bytes): %s", outputPath),
-						ExitCode:  execResult.ExitCode,
-						Stderr:    execResult.Stderr,
-						Timestamp: time.Now(),
-					}
-				}
-			}
-
-			if intercepted.IsSuccess {
-				// Success!
-				result.FinalResult = execResult
-				result.InterceptedResult = intercepted
-				result.Success = true
-				result.FinalStage = stage
-				result.FinalEncoder = currentEncoder
-
-				// Record successful attempt
-				result.AuditTrail = append(result.AuditTrail, RetryAuditEntry{
-					Timestamp:     attemptStart,
-					Stage:         stage,
-					AttemptNumber: attempt,
-					Args:          currentArgs,
-					ExitCode:      execResult.ExitCode,
-					Encoder:       currentEncoder,
-					Success:       true,
-					ExecResult:    execResult,
-				})
-
-				log.Printf("FFmpeg execution succeeded at stage %s (attempt %d)", stage, attempt)
-				return result
-			}
-		}
-
-		// Record failed attempt
-		var errorType string
-		var errorMsg string
-		var prunedParams []string
-
-		if intercepted.FFmpegError != nil {
-			errorType = intercepted.FFmpegError.Type.String()
-			errorMsg = intercepted.FFmpegError.Message
-		}
-
-		result.AuditTrail = append(result.AuditTrail, RetryAuditEntry{
-			Timestamp:     attemptStart,
-			Stage:         stage,
-			AttemptNumber: attempt,
-			Args:          currentArgs,
-			ErrorType:     errorType,
-			ErrorMessage:  errorMsg,
-			ExitCode:      execResult.ExitCode,
-			PrunedParams:  prunedParams,
-			Encoder:       currentEncoder,
-			Success:       false,
-			ExecResult:    execResult,
-		})
-
-		// Check if error is retryable
-		if intercepted.FFmpegError != nil && !intercepted.FFmpegError.IsRetryable() {
-			log.Printf("Non-retryable error (type=%s), stopping retries", errorType)
-			break
-		}
-
-		// Apply retry strategy for next attempt
-		if attempt < e.config.MaxRetries {
-			nextArgs, nextStage, pruned := e.applyRetryStrategy(currentArgs, intercepted, attempt, outputPath, isUserSelected, networkOutput)
-
-			// If the strategy returned an exhausted stage (no valid fallback), stop retrying
-			if nextStage == RetryStageExhausted {
-				log.Printf("No valid encoder fallback available for %s, stopping retries", currentEncoder)
-				break
-			}
-
-			// Update pruned params in last audit entry
-			if len(result.AuditTrail) > 0 {
-				result.AuditTrail[len(result.AuditTrail)-1].PrunedParams = pruned
-			}
-
-			// Check if we need to switch to software encoder
-			newEncoder := e.extractEncoder(nextArgs)
-			if newEncoder != currentEncoder {
-				log.Printf("Switching encoder from %s to %s for retry stage %s", currentEncoder, newEncoder, nextStage)
-				currentEncoder = newEncoder
-				isUserSelected = false // Encoder was chosen by the system as a fallback
-				if !e.fallback.IsHardwareEncoder(newEncoder) {
-					result.UsedSoftwareEncoder = true
-				}
-			}
-
-			currentArgs = nextArgs
-			stage = nextStage
-
-			// Apply retry interval
-			e.applyRetryInterval(ctx, attempt)
+		execResult, intercepted = out.result, out.intercepted
+		result.TotalAttempts = 1
+		recordAttemptAudit(result, stage, attemptNo, currentArgs, currentEncoder, execResult, intercepted)
+		if intercepted != nil && intercepted.IsSuccess {
+			return finishSuccess(result, stage, execResult, intercepted, currentEncoder)
 		}
 	}
 
-	if stoppedByEvidence != "" {
-		result.StoppedByEvidence = stoppedByEvidence
+	// C-146: at most one encoding retry, and none after cancellation or an
+	// exhausted budget.
+	nextArgs, nextEncoder := []string(nil), ""
+	if ctx.Err() == nil && e.maxEncodingRetries() > 0 {
+		nextArgs, nextEncoder = e.planEncodingRetry(currentArgs, currentEncoder, intercepted, encoderAutoSelected, userDeviceParam)
+	}
+	if nextArgs == nil {
+		finalize(result, RetryStageExhausted, false, execResult, intercepted, currentEncoder)
 		return result
 	}
-	if beginError != nil {
-		result.BeginError = beginError
+	if nextEncoder != currentEncoder {
+		if observer != nil {
+			observer.Fallback(currentEncoder, nextEncoder)
+		}
+		log.Printf("Switching encoder from %s to %s for encoding retry (C-146)", currentEncoder, nextEncoder)
+		result.UsedSoftwareEncoder = !e.fallback.IsHardwareEncoder(nextEncoder)
+	}
+	currentArgs, currentEncoder = nextArgs, nextEncoder
+	stage = RetryStageEncodingRetry
+	retryNo := attemptNo + 1
+
+	out := e.runAttempt(ctx, currentArgs, stage, retryNo, currentEncoder, outputPath, networkOutput, stdoutHandler, stderrHandler, onAttemptStart, hooks, observer, true)
+	if out.beginErr != nil {
+		result.BeginError = out.beginErr
+		result.FinalStage = stage
 		return result
 	}
-
-	// All retries exhausted
-	result.FinalStage = RetryStageExhausted
-	result.FinalEncoder = currentEncoder
-
-	// Execute one final attempt with software fallback if enabled.
-	// A cancelled job must not start another full transcode round: check the
-	// context before committing to the fallback attempt.
-	if ctx.Err() != nil {
-		log.Printf("Skipping final software fallback: context cancelled")
-	} else if e.config.EnableSoftwareFallback && !result.UsedSoftwareEncoder {
-		fallbackArgs := e.fallback.PrepareFallbackArgsWithSource(currentArgs, outputPath, isUserSelected)
-		if fallbackArgs != nil {
-			log.Printf("Attempting final software encoder fallback")
-			attemptStart := time.Now()
-			// Same boundary as a retry attempt: this is a fresh ffmpeg process.
-			if onAttemptStart != nil {
-				onAttemptStart()
-			}
-			fallbackExecArgs := fallbackArgs
-			fallbackCtx := ctx
-			if hooks != nil && hooks.Begin != nil {
-				replacedArgs, env, err := hooks.Begin(RetryStageSoftwareFallback.String(), result.TotalAttempts+1, fallbackArgs)
-				if err != nil {
-					result.BeginError = err
-					result.FinalStage = RetryStageSoftwareFallback
-					return result
-				}
-				fallbackExecArgs = replacedArgs
-				fallbackCtx = WithExecEnv(ctx, env)
-			}
-			clearStaleOutput(outputPath, networkOutput)
-			var execResult ExecResult
-			if stderrHandler != nil {
-				execResult = e.executor.ExecuteWithHandlers(fallbackCtx, fallbackExecArgs, stdoutHandler, stderrHandler)
-			} else if stdoutHandler != nil {
-				execResult = e.executor.ExecuteWithHandlers(fallbackCtx, fallbackExecArgs, stdoutHandler, nil)
-			} else {
-				execResult = e.executor.Execute(fallbackCtx, fallbackExecArgs)
-			}
-			result.TotalAttempts++
-			result.UsedSoftwareEncoder = true
-			if hooks != nil && hooks.End != nil {
-				if stop, reason := hooks.End(execResult); stop {
-					result.StoppedByEvidence = reason
-					result.FinalResult = execResult
-					result.FinalStage = RetryStageSoftwareFallback
-					return result
-				}
-			}
-
-			currentEncoder = e.extractEncoder(fallbackArgs)
-			result.FinalEncoder = currentEncoder
-
-			intercepted := e.interceptor.InterceptWithEncoder(ctx, execResult, currentEncoder)
-			if intercepted.IsSuccess {
-				// Validate output file for fallback attempt too.
-				// Skip for network outputs and "-" (stdout) — no local file is produced.
-				if !networkOutput && outputPath != "" && outputPath != "-" {
-					if info, err := os.Stat(outputPath); err != nil {
-						log.Printf("Fallback output file not accessible after exit code 0: %s: %v", outputPath, err)
-						intercepted.IsSuccess = false
-						intercepted.FFmpegError = &FFmpegError{
-							Type:      ErrorTypeOutputEmpty,
-							Message:   fmt.Sprintf("output file not found: %s", outputPath),
-							ExitCode:  execResult.ExitCode,
-							Stderr:    execResult.Stderr,
-							Timestamp: time.Now(),
-						}
-					} else if info.Size() == 0 {
-						log.Printf("Fallback output file is 0 bytes after exit code 0: %s", outputPath)
-						intercepted.IsSuccess = false
-						intercepted.FFmpegError = &FFmpegError{
-							Type:      ErrorTypeOutputEmpty,
-							Message:   fmt.Sprintf("output file is empty (0 bytes): %s", outputPath),
-							ExitCode:  execResult.ExitCode,
-							Stderr:    execResult.Stderr,
-							Timestamp: time.Now(),
-						}
-					}
-				}
-
-				if intercepted.IsSuccess {
-					result.FinalResult = execResult
-					result.InterceptedResult = intercepted
-					result.Success = true
-					result.FinalStage = RetryStageSoftwareFallback
-
-					result.AuditTrail = append(result.AuditTrail, RetryAuditEntry{
-						Timestamp:     attemptStart,
-						Stage:         RetryStageSoftwareFallback,
-						AttemptNumber: result.TotalAttempts,
-						Args:          fallbackArgs,
-						ExitCode:      execResult.ExitCode,
-						Encoder:       currentEncoder,
-						Success:       true,
-						ExecResult:    execResult,
-					})
-
-					return result
-				}
-			}
-
-			// Record final fallback failure
-			var errorType string
-			var errorMsg string
-			if intercepted.FFmpegError != nil {
-				errorType = intercepted.FFmpegError.Type.String()
-				errorMsg = intercepted.FFmpegError.Message
-			}
-
-			result.AuditTrail = append(result.AuditTrail, RetryAuditEntry{
-				Timestamp:     attemptStart,
-				Stage:         RetryStageSoftwareFallback,
-				AttemptNumber: result.TotalAttempts,
-				Args:          fallbackArgs,
-				ErrorType:     errorType,
-				ErrorMessage:  errorMsg,
-				ExitCode:      execResult.ExitCode,
-				Encoder:       currentEncoder,
-				Success:       false,
-				ExecResult:    execResult,
-			})
-		}
+	result.TotalAttempts = retryNo
+	recordAttemptAudit(result, stage, retryNo, currentArgs, currentEncoder, out.result, out.intercepted)
+	if out.stopped != "" {
+		result.StoppedByEvidence = out.stopped
+		finalize(result, stage, false, out.result, out.intercepted, currentEncoder)
+		return result
 	}
-
-	// Return final failure result
-	if len(result.AuditTrail) > 0 {
-		result.FinalResult = result.AuditTrail[len(result.AuditTrail)-1].ExecResult
-		result.InterceptedResult = e.interceptor.Intercept(ctx, result.FinalResult)
+	if out.intercepted != nil && out.intercepted.IsSuccess {
+		return finishSuccess(result, stage, out.result, out.intercepted, currentEncoder)
 	}
-
+	finalize(result, RetryStageExhausted, false, out.result, out.intercepted, currentEncoder)
 	return result
+}
+
+// runAttemptOutcome is one launched ffmpeg process's outcome.
+type runAttemptOutcome struct {
+	result      ExecResult
+	intercepted *InterceptedResult
+	stopped     string
+	beginErr    error
+}
+
+// runAttempt launches one ffmpeg process for the claim: caller evidence hooks,
+// output cleanup, the C-145 observer records, error interception and the local
+// output checks. No retry decision is made here.
+func (e *RetryExecutor) runAttempt(ctx context.Context, args []string, stage RetryStage, attemptNo int, currentEncoder string, outputPath string, networkOutput bool, stdoutHandler StdoutHandler, stderrHandler StderrHandler, onAttemptStart func(), hooks *executionHooks, observer attemptObserver, encodingRetry bool) runAttemptOutcome {
+	if onAttemptStart != nil {
+		onAttemptStart()
+	}
+	attemptArgs := args
+	attemptCtx := ctx
+	if hooks != nil && hooks.Begin != nil {
+		replacedArgs, env, err := hooks.Begin(stage.String(), attemptNo, args)
+		if err != nil {
+			return runAttemptOutcome{beginErr: err}
+		}
+		attemptArgs = replacedArgs
+		// The caller's environment describes this execution's channel, so it
+		// replaces (not extends) the job-wide retry environment.
+		attemptCtx = WithExecEnv(ctx, env)
+	}
+
+	clearStaleOutput(outputPath, networkOutput)
+
+	if observer != nil {
+		observer.Start(stage.String(), encodingRetry, attemptArgs)
+	}
+	var execResult ExecResult
+	switch {
+	case stderrHandler != nil:
+		execResult = e.executor.ExecuteWithHandlers(attemptCtx, attemptArgs, stdoutHandler, stderrHandler)
+	case stdoutHandler != nil:
+		execResult = e.executor.ExecuteWithHandlers(attemptCtx, attemptArgs, stdoutHandler, nil)
+	default:
+		execResult = e.executor.Execute(attemptCtx, attemptArgs)
+	}
+	if observer != nil {
+		observer.End(stage.String(), execResult)
+	}
+	if hooks != nil && hooks.End != nil {
+		if stop, reason := hooks.End(execResult); stop {
+			return runAttemptOutcome{result: execResult, stopped: reason}
+		}
+	}
+
+	intercepted := e.interceptor.InterceptWithEncoder(ctx, execResult, currentEncoder)
+	if intercepted.IsSuccess {
+		validateAttemptOutput(intercepted, execResult, outputPath, networkOutput)
+	}
+	return runAttemptOutcome{result: execResult, intercepted: intercepted}
+}
+
+// validateAttemptOutput clears success when ffmpeg exited 0 without producing a
+// local output. Network outputs and "-" (stdout) produce no local file.
+func validateAttemptOutput(intercepted *InterceptedResult, execResult ExecResult, outputPath string, networkOutput bool) {
+	if networkOutput || outputPath == "" || outputPath == "-" {
+		return
+	}
+	if info, err := os.Stat(outputPath); err != nil {
+		log.Printf("Output file not accessible after exit code 0: %s: %v", outputPath, err)
+		intercepted.IsSuccess = false
+		intercepted.FFmpegError = &FFmpegError{
+			Type:      ErrorTypeOutputEmpty,
+			Message:   fmt.Sprintf("output file not found: %s", outputPath),
+			ExitCode:  execResult.ExitCode,
+			Stderr:    execResult.Stderr,
+			Timestamp: time.Now(),
+		}
+		return
+	} else if info.Size() == 0 {
+		log.Printf("Output file is 0 bytes after exit code 0: %s", outputPath)
+		intercepted.IsSuccess = false
+		intercepted.FFmpegError = &FFmpegError{
+			Type:      ErrorTypeOutputEmpty,
+			Message:   fmt.Sprintf("output file is empty (0 bytes): %s", outputPath),
+			ExitCode:  execResult.ExitCode,
+			Stderr:    execResult.Stderr,
+			Timestamp: time.Now(),
+		}
+	}
+}
+
+// recordAttemptAudit appends one attempt to the retry audit trail.
+func recordAttemptAudit(result *RetryResult, stage RetryStage, attemptNo int, args []string, encoder string, execResult ExecResult, intercepted *InterceptedResult) {
+	entry := RetryAuditEntry{
+		Timestamp:     time.Now(),
+		Stage:         stage,
+		AttemptNumber: attemptNo,
+		Args:          append([]string(nil), args...),
+		ExitCode:      execResult.ExitCode,
+		Encoder:       encoder,
+		Success:       intercepted != nil && intercepted.IsSuccess,
+		ExecResult:    execResult,
+	}
+	if intercepted != nil && intercepted.FFmpegError != nil {
+		entry.ErrorType = intercepted.FFmpegError.Type.String()
+		entry.ErrorMessage = intercepted.FFmpegError.Message
+	}
+	result.AuditTrail = append(result.AuditTrail, entry)
+}
+
+// finishSuccess finalizes a successful claim.
+func finishSuccess(result *RetryResult, stage RetryStage, execResult ExecResult, intercepted *InterceptedResult, encoder string) *RetryResult {
+	result.Success = true
+	finalize(result, stage, true, execResult, intercepted, encoder)
+	return result
+}
+
+// finalize records the terminal outcome of the claim.
+func finalize(result *RetryResult, stage RetryStage, success bool, execResult ExecResult, intercepted *InterceptedResult, encoder string) {
+	result.FinalStage = stage
+	result.Success = success
+	result.FinalResult = execResult
+	result.InterceptedResult = intercepted
+	result.FinalEncoder = encoder
+}
+
+// priorAttempt describes an attempt the caller already ran for this claim, so
+// the retry executor never repeats it.
+type priorAttempt struct {
+	attempts    int
+	result      ExecResult
+	intercepted *InterceptedResult
 }
 
 // clearStaleOutput removes the output left by a previous ffmpeg process before
 // the next attempt launches. ffmpeg's native no -y semantics refuse to
 // overwrite an existing file, and a failed attempt can leave a 0-byte or
-// partial output behind, so both the retry loop and the final software
-// fallback must start from nothing. Network outputs and "-" (stdout) write no
-// local file and are skipped.
+// partial output behind, so every attempt must start from nothing. Network
+// outputs and "-" (stdout) write no local file and are skipped.
 func clearStaleOutput(outputPath string, networkOutput bool) {
 	if networkOutput || outputPath == "" || outputPath == "-" {
 		return
@@ -645,152 +532,258 @@ func clearStaleOutput(outputPath string, networkOutput bool) {
 	}
 }
 
-// determineStage determines the retry stage based on attempt number.
-func (e *RetryExecutor) determineStage(attempt int) RetryStage {
-	switch attempt {
-	case 1:
-		return RetryStageInitial
-	case 2:
-		return RetryStageHardwarePruned
-	case 3:
-		return RetryStageAdvancedPruned
+// maxEncodingRetries is the number of encoding retries C-146 permits: at most
+// one per claim. The operator's retry count can disable it but never raise it.
+func (e *RetryExecutor) maxEncodingRetries() int {
+	if e.config == nil || e.config.MaxRetries <= 1 {
+		return 0
+	}
+	return 1
+}
+
+// planEncodingRetry returns the arguments and encoder for the single retry
+// C-146 permits, or nil when no retry is allowed.
+func (e *RetryExecutor) planEncodingRetry(args []string, currentEncoder string, intercepted *InterceptedResult, encoderAutoSelected, userDeviceParam bool) ([]string, string) {
+	if intercepted == nil || intercepted.FFmpegError == nil {
+		return nil, ""
+	}
+	if !isEncodingFailure(intercepted.FFmpegError.Type) {
+		return nil, ""
+	}
+	// A user-supplied device must not be rewritten when the device is what
+	// failed. Only a proven encoder gap (the encoder itself is gone) may still
+	// switch encoders; an init or parameter failure keeps everything (C-146).
+	if userDeviceParam && intercepted.FFmpegError.Type != ErrorTypeEncoderNotFound &&
+		intercepted.FFmpegError.Type != ErrorTypeUnsupportedCodec {
+		log.Printf("Keeping encoder %s: the user's device may be at fault, the encoder is not (C-146)", currentEncoder)
+		return nil, ""
+	}
+	// An explicitly requested encoder that merely fails to initialise or
+	// rejects parameters is not proven unavailable: keep it (C-71/F4).
+	if !encoderAutoSelected && !isConfirmedUnavailable(intercepted.FFmpegError.Type) {
+		log.Printf("Keeping user-selected encoder %s: %s is not a confirmation of unavailability",
+			currentEncoder, intercepted.FFmpegError.Type)
+		return nil, ""
+	}
+	caps := e.hwCaps.Load()
+	target := sameFamilyCandidate(currentEncoder, caps)
+	if target == "" {
+		return nil, ""
+	}
+	// The operator's software-fallback switch governs whether the retry may
+	// land on a software encoder; hardware candidates stay eligible.
+	if e.config != nil && !e.config.EnableSoftwareFallback && !e.fallback.IsHardwareEncoder(target) {
+		return nil, ""
+	}
+	return retryArgsFor(args, target, caps), target
+}
+
+// isEncodingFailure reports whether the error is an encoding failure C-146
+// governs. Process crashes, output and I/O failures are not encoding retries.
+func isEncodingFailure(t FFmpegErrorType) bool {
+	switch t {
+	case ErrorTypeEncoderNotFound, ErrorTypeDeviceNotFound, ErrorTypeUnsupportedCodec,
+		ErrorTypeHWAccelFailed, ErrorTypeInvalidArgument:
+		return true
 	default:
-		return RetryStageSoftwareFallback
+		return false
 	}
 }
 
-// applyRetryStrategy applies the appropriate retry strategy for the given attempt.
-// Returns the new arguments, the new stage, and a list of pruned parameters.
-// isUserSelected indicates whether the current encoder was explicitly chosen by the user
-// (true) or was itself chosen by the system as a fallback from a previous failure (false).
-// networkOutput indicates the output is a network URL — when true, output_empty is never
-// a valid reason to trigger encoder fallback since no local file is expected.
-func (e *RetryExecutor) applyRetryStrategy(args []string, intercepted *InterceptedResult, attempt int, outputPath string, isUserSelected bool, networkOutput bool) ([]string, RetryStage, []string) {
-	// Immediate software fallback for output-empty errors.
-	// When FFmpeg exits 0 but produces 0-byte output, the encoder is effectively
-	// broken (e.g., unknown codec falls back to a64multi which cannot be muxed).
-	// Skip progressive pruning and switch directly to a valid software encoder.
-	// Skip for network outputs — output_empty is expected for network URLs
-	// since no local file is produced. Retrying won't change anything.
-	if !networkOutput && intercepted != nil && intercepted.FFmpegError != nil &&
-		intercepted.FFmpegError.Type == ErrorTypeOutputEmpty {
-		fallbackArgs := e.fallback.PrepareFallbackArgsWithSource(args, outputPath, isUserSelected)
-		if fallbackArgs != nil {
-			swEncoder := e.extractEncoder(fallbackArgs)
-			currentEncoder := e.extractEncoder(args)
-			// Only switch if we actually get a different encoder
-			if swEncoder != "" && swEncoder != currentEncoder {
-				return fallbackArgs, RetryStageSoftwareFallback, []string{"fallback_to_software_output_empty"}
+// isConfirmedUnavailable reports whether the error proves the encoder cannot be
+// used on this node, as opposed to an init or parameter failure.
+func isConfirmedUnavailable(t FFmpegErrorType) bool {
+	switch t {
+	case ErrorTypeEncoderNotFound, ErrorTypeDeviceNotFound, ErrorTypeUnsupportedCodec:
+		return true
+	default:
+		return false
+	}
+}
+
+// sameFamilyCandidate picks the retry encoder: same codec family, hardware
+// candidates with a proven node first (C-70), then software.
+func sameFamilyCandidate(current string, caps *rewrite.HardwareCapabilities) string {
+	family := encoder.EncoderFamily(current).CodecFormat()
+	if family == "" {
+		return ""
+	}
+	var hardware, software []string
+	if caps != nil {
+		for _, candidate := range caps.AvailableEncoders {
+			name := string(candidate)
+			if name == current || candidate.CodecFormat() != family {
+				continue
+			}
+			if candidate.IsHardware() || containsEncoder(caps.HardwareEncoders, candidate) {
+				if _, proven := caps.ProvenDevicePaths[candidate]; !proven {
+					continue
+				}
+				hardware = append(hardware, name)
+				continue
+			}
+			software = append(software, name)
+		}
+		hardware = sortByEncoderPriority(hardware, caps.EncoderPriority)
+	}
+	if len(hardware) > 0 {
+		return hardware[0]
+	}
+	if len(software) == 0 {
+		if sw := string(rewrite.SoftwareEncoderForCodec(family)); sw != "" && sw != current {
+			software = append(software, sw)
+		}
+	}
+	if len(software) > 0 {
+		return software[0]
+	}
+	return ""
+}
+
+func containsEncoder(list []encoder.EncoderFamily, target encoder.EncoderFamily) bool {
+	for _, candidate := range list {
+		if candidate == target {
+			return true
+		}
+	}
+	return false
+}
+
+func sortByEncoderPriority(names []string, priority []rewrite.EncoderPriorityEntry) []string {
+	if len(names) < 2 || len(priority) == 0 {
+		return names
+	}
+	rank := make(map[string]int, len(priority))
+	for _, entry := range priority {
+		rank[string(entry.Encoder)] = entry.Priority
+	}
+	sort.SliceStable(names, func(i, j int) bool {
+		ri, rj := rank[names[i]], rank[names[j]]
+		if ri != rj {
+			return ri > rj
+		}
+		return names[i] < names[j]
+	})
+	return names
+}
+
+// retryArgsFor rebuilds arguments for the retry encoder: the encoder token is
+// replaced in place, the failed encoder's device parameters are removed, and a
+// hardware target gets its own proven node. User parameters are untouched.
+func retryArgsFor(args []string, target string, caps *rewrite.HardwareCapabilities) []string {
+	result := rewrite.ReplacePrimaryVideoEncoder(args, encoder.EncoderFamily(target), caps)
+	result = pruneDeviceParams(result)
+	deviceParams := retryDeviceParams(encoder.EncoderFamily(target), caps)
+	if len(deviceParams) == 0 {
+		// The upload filter belongs to the failed VAAPI encoder; a software
+		// target cannot upload frames without a hardware device. Hardware
+		// targets keep it: QSV uploads the same way VAAPI does.
+		result = stripVAAPIUploadFilter(result)
+	}
+	if strings.HasSuffix(target, "_qsv") {
+		// -init_hw_device is a global option and must precede the input; the
+		// per-file qsv_device option goes before the output path.
+		result = rewrite.InsertBeforeOutputPath(result, deviceParams[2:])
+		prepend := append([]string{}, deviceParams[:2]...)
+		result = append(prepend, result...)
+	} else if len(deviceParams) > 0 {
+		result = rewrite.InsertBeforeOutputPath(result, deviceParams)
+	}
+	if strings.HasSuffix(target, "_vaapi") {
+		result = rewrite.EnsureVAAPIUploadFilter(result)
+	}
+	return result
+}
+
+// pruneDeviceParams removes the failed encoder's device selection and the VAAPI
+// pixel format the injector added.
+func pruneDeviceParams(args []string) []string {
+	dropWithValue := map[string]bool{
+		"-vaapi_device":   true,
+		"-qsv_device":     true,
+		"-init_hw_device": true,
+		"-hwaccel_device": true,
+		"-gpu":            true,
+	}
+	result := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			result = append(result, args[i:]...)
+			break
+		}
+		if dropWithValue[arg] {
+			if i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		if arg == "-pix_fmt" && i+1 < len(args) && args[i+1] == "vaapi" {
+			i++
+			continue
+		}
+		result = append(result, arg)
+	}
+	return result
+}
+
+// stripVAAPIUploadFilter removes the upload the VAAPI injection added, or its
+// appended suffix when the user's own filter graph preceded it.
+func stripVAAPIUploadFilter(args []string) []string {
+	result := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if isVideoFilterFlag(arg) && i+1 < len(args) {
+			value := args[i+1]
+			switch {
+			case value == "format=nv12,hwupload":
+				i++
+				continue
+			case strings.HasSuffix(value, ",format=nv12,hwupload"):
+				result = append(result, arg, strings.TrimSuffix(value, ",format=nv12,hwupload"))
+				i++
+				continue
 			}
 		}
+		result = append(result, arg)
 	}
-
-	// For encoder-not-found errors, pruning hardware/advanced params won't help.
-	// Immediately try software encoder fallback to find a valid encoder.
-	// Use PrepareFallbackArgsWithSource to enable chained fallback when the
-	// current encoder was itself a system-selected fallback.
-	if intercepted != nil && intercepted.FFmpegError != nil && intercepted.FFmpegError.Type == ErrorTypeEncoderNotFound {
-		fallbackArgs := e.fallback.PrepareFallbackArgsWithSource(args, outputPath, isUserSelected)
-		if fallbackArgs != nil {
-			return fallbackArgs, RetryStageSoftwareFallback, []string{"fallback_to_software"}
-		}
-		// No fallback available — return args unchanged to let the loop exit
-		return args, RetryStageExhausted, nil
-	}
-
-	switch attempt {
-	case 1:
-		// First retry: remove hardware-specific parameters
-		prunedArgs, prunedParams := e.pruneHardwareParams(args)
-		return prunedArgs, RetryStageHardwarePruned, prunedParams
-
-	case 2:
-		// Second retry: remove advanced encoding parameters
-		prunedArgs, prunedParams := e.pruneAdvancedParams(args)
-		return prunedArgs, RetryStageAdvancedPruned, prunedParams
-
-	default:
-		// Third+ retry: fallback to software encoder
-		fallbackArgs := e.fallback.PrepareFallbackArgsWithSource(args, outputPath, isUserSelected)
-		if fallbackArgs != nil {
-			return fallbackArgs, RetryStageSoftwareFallback, []string{"fallback_to_software"}
-		}
-		return args, RetryStageAdvancedPruned, nil
-	}
+	return result
 }
 
-// pruneHardwareParams removes hardware-specific parameters and switches to a software encoder.
-// Returns the pruned arguments and a list of removed parameters.
-func (e *RetryExecutor) pruneHardwareParams(args []string) ([]string, []string) {
-	// Get recommendations based on hardware acceleration error
-	recommendations := e.pruner.GetPruneRecommendations(ErrorTypeHWAccelFailed, "hwaccel")
-
-	// Also add device-specific params
-	deviceParams := []string{"-hwaccel_device", "-vaapi_device", "-qsv_device", "-gpu"}
-	recommendations = append(recommendations, deviceParams...)
-
-	// Deduplicate
-	removeSet := make(map[string]bool)
-	for _, p := range recommendations {
-		removeSet[p] = true
-	}
-	prunedParams := make([]string, 0, len(removeSet))
-	for p := range removeSet {
-		prunedParams = append(prunedParams, p)
-	}
-
-	prunedArgs := e.pruner.PruneParams(args, prunedParams)
-
-	// Also switch encoder from hardware to software.
-	// If hardware params are being pruned, the hardware encoder won't work,
-	// so we must replace it with its software equivalent.
-	currentEncoder := e.extractEncoder(prunedArgs)
-	if currentEncoder != "" && e.fallback.IsHardwareEncoder(currentEncoder) {
-		fallbackArgs := e.fallback.PrepareFallbackArgs(prunedArgs, "", true)
-		if fallbackArgs != nil {
-			swEncoder := e.extractEncoder(fallbackArgs)
-			if swEncoder != "" && swEncoder != currentEncoder {
-				prunedArgs = fallbackArgs
-				prunedParams = append(prunedParams, "encoder:"+currentEncoder+"->"+swEncoder)
-			}
-		}
-	}
-
-	return prunedArgs, prunedParams
+// isVideoFilterFlag reports whether the token selects the video filter graph.
+func isVideoFilterFlag(arg string) bool {
+	return arg == "-vf" || arg == "-filter:v" || strings.HasPrefix(arg, "-filter:v:")
 }
 
-// pruneAdvancedParams removes advanced encoding parameters.
-// Returns the pruned arguments and a list of removed parameters.
-func (e *RetryExecutor) pruneAdvancedParams(args []string) ([]string, []string) {
-	// First prune hardware params, then add advanced params
-	prunedArgs, hwPruned := e.pruneHardwareParams(args)
-
-	// Additional advanced params to remove
-	advancedParams := []string{
-		"-profile", "-profile:v",
-		"-level", "-level:v",
-		"-tier",
-		"-preset",
-		"-tune",
+// retryDeviceParams returns the C-143 device arguments for a proven hardware
+// target. A default-node proof needs no argument.
+func retryDeviceParams(target encoder.EncoderFamily, caps *rewrite.HardwareCapabilities) []string {
+	if caps == nil {
+		return nil
 	}
-
-	// Deduplicate with already pruned
-	prunedSet := make(map[string]bool)
-	for _, p := range hwPruned {
-		prunedSet[p] = true
+	paths := caps.ProvenDevicePaths[target]
+	if len(paths) == 0 || paths[0] == "" {
+		return nil
 	}
-
-	newPruned := make([]string, 0)
-	for _, p := range advancedParams {
-		if !prunedSet[p] {
-			newPruned = append(newPruned, p)
-		}
+	path := paths[0]
+	switch {
+	case strings.HasSuffix(string(target), "_vaapi"):
+		return []string{"-vaapi_device", path, "-pix_fmt", "vaapi"}
+	case strings.HasSuffix(string(target), "_qsv"):
+		return []string{"-init_hw_device", "qsv=hw,child_device=" + path, "-qsv_device", path}
+	case strings.HasSuffix(string(target), "_nvenc"):
+		return []string{"-gpu", nvencIndex(path)}
 	}
+	return nil
+}
 
-	prunedArgs = e.pruner.PruneParams(prunedArgs, newPruned)
-	allPruned := append(hwPruned, newPruned...)
-
-	return prunedArgs, allPruned
+// nvencIndex converts "/dev/nvidiaN" to the -gpu index; other identifiers pass
+// through.
+func nvencIndex(path string) string {
+	if index, ok := strings.CutPrefix(path, "/dev/nvidia"); ok {
+		return index
+	}
+	return path
 }
 
 // applyRetryInterval applies the configured retry interval.

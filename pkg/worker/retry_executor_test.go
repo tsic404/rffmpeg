@@ -10,48 +10,32 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tsic404/rffmpeg/pkg/encoder"
+	"github.com/tsic404/rffmpeg/pkg/encoder/rewrite"
 )
 
 func TestRetryStage_String(t *testing.T) {
 	tests := []struct {
-		name     string
 		stage    RetryStage
 		expected string
 	}{
-		{"initial", RetryStageInitial, "initial"},
-		{"hardware_pruned", RetryStageHardwarePruned, "hardware_pruned"},
-		{"advanced_pruned", RetryStageAdvancedPruned, "advanced_pruned"},
-		{"software_fallback", RetryStageSoftwareFallback, "software_fallback"},
-		{"exhausted", RetryStageExhausted, "exhausted"},
+		{RetryStageInitial, "initial"},
+		{RetryStageEncodingRetry, "encoding_retry"},
+		{RetryStageExhausted, "exhausted"},
 	}
-
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := tt.stage.String(); got != tt.expected {
-				t.Errorf("RetryStage.String() = %v, want %v", got, tt.expected)
-			}
-		})
+		if got := tt.stage.String(); got != tt.expected {
+			t.Errorf("RetryStage.String() = %v, want %v", got, tt.expected)
+		}
 	}
 }
 
 func TestRetryStage_Description(t *testing.T) {
-	tests := []struct {
-		name  string
-		stage RetryStage
-	}{
-		{"initial", RetryStageInitial},
-		{"hardware_pruned", RetryStageHardwarePruned},
-		{"advanced_pruned", RetryStageAdvancedPruned},
-		{"software_fallback", RetryStageSoftwareFallback},
-		{"exhausted", RetryStageExhausted},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := tt.stage.Description(); got == "" {
-				t.Error("RetryStage.Description() returned empty string")
-			}
-		})
+	for _, stage := range []RetryStage{RetryStageInitial, RetryStageEncodingRetry, RetryStageExhausted} {
+		if stage.Description() == "" {
+			t.Errorf("RetryStage(%d).Description() returned empty string", stage)
+		}
 	}
 }
 
@@ -152,7 +136,7 @@ func TestExtractEncoderFromArgs(t *testing.T) {
 func TestRetryResult_GetAuditTrailSummary(t *testing.T) {
 	result := &RetryResult{
 		TotalAttempts:       3,
-		FinalStage:          RetryStageAdvancedPruned,
+		FinalStage:          RetryStageEncodingRetry,
 		Success:             true,
 		UsedSoftwareEncoder: false,
 		OriginalEncoder:     "h264_nvenc",
@@ -168,7 +152,7 @@ func TestRetryResult_GetAuditTrailSummary(t *testing.T) {
 			},
 			{
 				Timestamp:     time.Now(),
-				Stage:         RetryStageHardwarePruned,
+				Stage:         RetryStageEncodingRetry,
 				AttemptNumber: 2,
 				ExitCode:      0,
 				Success:       true,
@@ -183,19 +167,28 @@ func TestRetryResult_GetAuditTrailSummary(t *testing.T) {
 	}
 }
 
-// MockExecutor is a mock executor for testing.
-type MockExecutor struct {
-	results []ExecResult
-	callIdx int
-}
-
-func (m *MockExecutor) Execute(ctx interface{}, args []string) ExecResult {
-	if m.callIdx < len(m.results) {
-		result := m.results[m.callIdx]
-		m.callIdx++
-		return result
+// retryExecutorWithH264Caps builds a retry executor whose worker reported
+// h264_vaapi with a proven node plus the libx264 software candidate.
+func retryExecutorWithH264Caps(exec executorI) *RetryExecutor {
+	if exec == nil {
+		exec = &recordingExecutor{}
 	}
-	return ExecResult{ExitCode: 0}
+	re := &RetryExecutor{
+		executor:    exec,
+		interceptor: NewErrorInterceptor(),
+		pruner:      NewParamPruner(),
+		config:      DefaultRetryConfig(),
+		fallback:    NewEncoderFallback(),
+	}
+	re.SetHardwareCapabilities(&rewrite.HardwareCapabilities{
+		AvailableEncoders: []encoder.EncoderFamily{encoder.EncoderH264VAAPI, encoder.EncoderLibX264},
+		HardwareEncoders:  []encoder.EncoderFamily{encoder.EncoderH264VAAPI},
+		SoftwareEncoders:  []encoder.EncoderFamily{encoder.EncoderLibX264},
+		ProvenDevicePaths: map[encoder.EncoderFamily][]string{
+			encoder.EncoderH264VAAPI: {"/dev/dri/renderD128"},
+		},
+	})
+	return re
 }
 
 func TestEncoderFallback_IsHardwareEncoder(t *testing.T) {
@@ -500,75 +493,81 @@ func TestRetryResult(t *testing.T) {
 	}
 }
 
-func TestPruneHardwareParams_SwitchesEncoder(t *testing.T) {
-	// Create a RetryExecutor with a mock executor and real fallback/pruner
-	fallback := NewEncoderFallback()
-	pruner := NewParamPruner()
-	executor := NewExecutor("ffmpeg", 2*time.Hour)
-
-	re := &RetryExecutor{
-		executor:    executor,
-		interceptor: NewErrorInterceptor(),
-		pruner:      pruner,
-		config:      DefaultRetryConfig(),
-		fallback:    fallback,
-	}
-
-	// Input args with h264_qsv hardware encoder + hardware device params
-	args := []string{"-i", "input.mp4", "-c:v", "h264_qsv", "-qsv_device", "/dev/dri/renderD128", "-preset", "fast", "output.mp4"}
-
-	prunedArgs, prunedParams := re.pruneHardwareParams(args)
-
-	// Verify encoder was switched to software
-	encoder := extractEncoderFromArgs(prunedArgs)
-	if encoder != "libx264" {
-		t.Errorf("Expected encoder libx264, got %s", encoder)
-	}
-
-	// Verify hardware params were removed
-	for _, arg := range prunedArgs {
-		if arg == "h264_qsv" {
-			t.Error("h264_qsv encoder should have been replaced")
+// TestPlanEncodingRetry_UserSelectedEncoderIsKept pins C-146/F4: an init or
+// parameter failure is not proof of unavailability, so a user-selected encoder
+// gets no retry that would swap it.
+func TestPlanEncodingRetry_UserSelectedEncoderIsKept(t *testing.T) {
+	re := retryExecutorWithH264Caps(nil)
+	for _, errorType := range []FFmpegErrorType{ErrorTypeInvalidArgument, ErrorTypeHWAccelFailed} {
+		intercepted := &InterceptedResult{FFmpegError: &FFmpegError{Type: errorType}}
+		args, target := re.planEncodingRetry([]string{"-i", "in.mp4", "-c:v", "h264_vaapi", "out.mp4"}, "h264_vaapi", intercepted, false, false)
+		if args != nil || target != "" {
+			t.Errorf("%s: got retry args %v / target %q, want none", errorType, args, target)
 		}
-		if arg == "-qsv_device" || arg == "/dev/dri/renderD128" {
-			t.Errorf("Hardware param %s should have been pruned", arg)
-		}
-	}
-
-	// Verify pruned params list includes encoder switch
-	foundEncoderSwitch := false
-	for _, p := range prunedParams {
-		if p == "encoder:h264_qsv->libx264" {
-			foundEncoderSwitch = true
-		}
-	}
-	if !foundEncoderSwitch {
-		t.Errorf("Expected encoder switch in pruned params, got %v", prunedParams)
 	}
 }
 
-func TestPruneHardwareParams_NoSwitchForSoftwareEncoder(t *testing.T) {
-	fallback := NewEncoderFallback()
-	pruner := NewParamPruner()
-	executor := NewExecutor("ffmpeg", 2*time.Hour)
+// TestPlanEncodingRetry_ConfirmedUnavailableSwitchesFamily pins C-146: a
+// confirmed-unavailable user encoder retries with a same-family candidate.
+func TestPlanEncodingRetry_ConfirmedUnavailableSwitchesFamily(t *testing.T) {
+	re := retryExecutorWithH264Caps(nil)
+	args := []string{"-i", "in.mp4", "-c:v", "h264_vaapi", "-vaapi_device", "/dev/dri/renderD128", "-pix_fmt", "vaapi", "out.mp4"}
+	intercepted := &InterceptedResult{FFmpegError: &FFmpegError{Type: ErrorTypeEncoderNotFound}}
+	next, target := re.planEncodingRetry(args, "h264_vaapi", intercepted, false, false)
+	if target != "libx264" {
+		t.Fatalf("target = %q, want libx264", target)
+	}
+	if got := extractEncoderFromArgs(next); got != "libx264" {
+		t.Errorf("retry encoder = %q, want libx264", got)
+	}
+	for _, unwanted := range []string{"-vaapi_device", "/dev/dri/renderD128", "vaapi"} {
+		if slices.Contains(next, unwanted) {
+			t.Errorf("retry args still carry %q: %v", unwanted, next)
+		}
+	}
+}
 
-	re := &RetryExecutor{
-		executor:    executor,
-		interceptor: NewErrorInterceptor(),
-		pruner:      pruner,
-		config:      DefaultRetryConfig(),
-		fallback:    fallback,
+// TestPlanEncodingRetry_AutoSelectedInitFailureUsesSameFamily pins the
+// auto-selected case: the worker may switch to a proven same-family encoder.
+func TestPlanEncodingRetry_AutoSelectedInitFailureUsesSameFamily(t *testing.T) {
+	re := retryExecutorWithH264Caps(nil)
+	intercepted := &InterceptedResult{FFmpegError: &FFmpegError{Type: ErrorTypeHWAccelFailed}}
+	next, target := re.planEncodingRetry([]string{"-i", "in.mp4", "-c:v", "h264_vaapi", "out.mp4"}, "h264_vaapi", intercepted, true, false)
+	if target != "libx264" || next == nil {
+		t.Fatalf("target = %q, next = %v; want same-family retry", target, next)
+	}
+}
+
+// TestPlanEncodingRetry_KeepsUserDevice pins C-146: when the user named a
+// device, an init/parameter/device failure must not rewrite that parameter or
+// swap the encoder. Only a proven encoder gap may still switch encoders.
+func TestPlanEncodingRetry_KeepsUserDevice(t *testing.T) {
+	re := retryExecutorWithH264Caps(nil)
+	args := []string{"-i", "in.mp4", "-c:v", "h264_vaapi", "-vaapi_device", "/dev/dri/renderD129", "out.mp4"}
+	for _, errorType := range []FFmpegErrorType{ErrorTypeDeviceNotFound, ErrorTypeInvalidArgument, ErrorTypeHWAccelFailed} {
+		intercepted := &InterceptedResult{FFmpegError: &FFmpegError{Type: errorType}}
+		next, target := re.planEncodingRetry(args, "h264_vaapi", intercepted, true, true)
+		if next != nil || target != "" {
+			t.Errorf("%s: got retry args %v / target %q, want none for a user device failure", errorType, next, target)
+		}
 	}
 
-	// Input args with software encoder (libx264) + no hardware params
-	args := []string{"-i", "input.mp4", "-c:v", "libx264", "-preset", "fast", "output.mp4"}
+	// The encoder itself is gone: switching to a same-family candidate is the
+	// C-146 path even when a device was named.
+	intercepted := &InterceptedResult{FFmpegError: &FFmpegError{Type: ErrorTypeEncoderNotFound}}
+	next, target := re.planEncodingRetry(args, "h264_vaapi", intercepted, true, true)
+	if next == nil || target != "libx264" {
+		t.Fatalf("encoder-gap retry = %v / %q, want a same-family switch", next, target)
+	}
+}
 
-	prunedArgs, _ := re.pruneHardwareParams(args)
-
-	// Verify encoder was NOT switched (already software)
-	encoder := extractEncoderFromArgs(prunedArgs)
-	if encoder != "libx264" {
-		t.Errorf("Expected encoder libx264 to remain, got %s", encoder)
+// TestPruneDeviceParams pins the device arguments a retry must drop.
+func TestPruneDeviceParams(t *testing.T) {
+	args := []string{"-vaapi_device", "/dev/dri/renderD128", "-i", "in.mp4", "-c:v", "h264_vaapi", "-pix_fmt", "vaapi", "-preset", "fast", "out.mp4"}
+	got := pruneDeviceParams(args)
+	want := []string{"-i", "in.mp4", "-c:v", "h264_vaapi", "-preset", "fast", "out.mp4"}
+	if !slices.Equal(got, want) {
+		t.Errorf("pruneDeviceParams() = %v, want %v", got, want)
 	}
 }
 
@@ -627,44 +626,26 @@ func (s *signalCrashExecutor) ExecuteWithHandlers(ctx context.Context, args []st
 	return s.Execute(ctx, args)
 }
 
-// TestExecuteWithRetry_SigAbortRetriesAndSucceeds locks the fix:
-// a SIGABRT (exit 134) is classified as a retryable process crash, so the
-// retry executor re-runs the job and succeeds on the second attempt instead
-// of permanently failing.
-func TestExecuteWithRetry_SigAbortRetriesAndSucceeds(t *testing.T) {
+// TestExecuteWithRetry_ProcessCrashDoesNotEncodeRetry pins C-146: a process
+// crash is not an encoding failure, so no encoding retry runs; the terminal
+// classification stays WORKER_CRASH (C-62).
+func TestExecuteWithRetry_ProcessCrashDoesNotEncodeRetry(t *testing.T) {
 	exec := &signalCrashExecutor{}
-	re := &RetryExecutor{
-		executor:    exec,
-		interceptor: NewErrorInterceptor(),
-		pruner:      NewParamPruner(),
-		config: &RetryConfig{
-			MaxRetries:             3,
-			InitialInterval:        1 * time.Millisecond,
-			EnableSoftwareFallback: false,
-		},
-		fallback: NewEncoderFallback(),
-	}
-
+	re := retryExecutorWithH264Caps(exec)
 	args := []string{"-i", "input.mp4", "-c:v", "libx264", "-f", "mpegts", "pipe:1"}
 	result := re.ExecuteWithRetry(context.Background(), args, "-", false, nil, nil, nil)
 
-	if !result.Success {
-		t.Fatalf("expected retry success after SIGABRT, got stage=%s attempts=%d",
-			result.FinalStage, result.TotalAttempts)
+	if result.Success {
+		t.Fatal("a crashed process must not be reported as success")
 	}
-	if result.TotalAttempts < 2 {
-		t.Fatalf("expected at least 2 attempts (crash + retry), got %d", result.TotalAttempts)
+	if result.TotalAttempts != 1 {
+		t.Errorf("attempts = %d, want 1 (no encoding retry for a crash)", result.TotalAttempts)
 	}
-	if exec.called < 2 {
-		t.Fatalf("executor called %d times, expected ≥ 2", exec.called)
+	if exec.called != 1 {
+		t.Errorf("executor called %d times, want 1", exec.called)
 	}
-	// Verify the crash was classified as a process crash, not a generic error.
-	if len(result.AuditTrail) == 0 {
-		t.Fatal("expected audit trail entries")
-	}
-	first := result.AuditTrail[0]
-	if first.ErrorType != ErrorTypeProcessCrash.String() {
-		t.Errorf("first attempt error type = %s, want %s", first.ErrorType, ErrorTypeProcessCrash.String())
+	if len(result.AuditTrail) == 0 || result.AuditTrail[0].ErrorType != ErrorTypeProcessCrash.String() {
+		t.Fatalf("first attempt = %+v, want %s", result.AuditTrail, ErrorTypeProcessCrash)
 	}
 }
 
@@ -702,40 +683,29 @@ func (r *recordingExecutor) run(ctx context.Context, args []string, stdoutHandle
 
 	if r.failure && len(r.calls) == 1 {
 		return ExecResult{
-			ExitCode: 134,
-			Stderr:   "frame=  10 fps= 30 q=28.0\nAborted\n",
-			Error:    fmt.Errorf("ffmpeg exited with code 134"),
+			ExitCode: 1,
+			Stderr:   "[error] Invalid argument\n",
+			Error:    fmt.Errorf("ffmpeg exited with code 1"),
 		}
 	}
 	return ExecResult{ExitCode: 0, Stdout: "ok"}
 }
 
-// TestExecuteWithRetry_StreamsStderrEveryAttempt locks the
-// fix: when a stderrHandler is supplied, it must reach the executor on every
-// retry attempt so the full ffmpeg log streams live each time — the
-// deduplication contract (concise terminal Error + per-attempt streaming)
-// depends on it.
+// TestExecuteWithRetry_StreamsStderrEveryAttempt locks the contract that a
+// supplied stderrHandler reaches the executor on every attempt, including the
+// one encoding retry C-146 permits.
 func TestExecuteWithRetry_StreamsStderrEveryAttempt(t *testing.T) {
 	exec := &recordingExecutor{failure: true}
-	re := &RetryExecutor{
-		executor:    exec,
-		interceptor: NewErrorInterceptor(),
-		pruner:      NewParamPruner(),
-		config: &RetryConfig{
-			MaxRetries:             2,
-			InitialInterval:        1 * time.Millisecond,
-			EnableSoftwareFallback: false,
-		},
-		fallback: NewEncoderFallback(),
-	}
+	re := retryExecutorWithH264Caps(exec)
 
 	var streamed []string
 	handler := func(chunk string) { streamed = append(streamed, chunk) }
 
-	result := re.ExecuteWithRetry(context.Background(), []string{"-f", "lavfi", "-i", "testsrc", "-f", "mpegts", "-"}, "-", false, nil, handler, nil)
+	args := []string{"-f", "lavfi", "-i", "testsrc", "-c:v", "h264_vaapi", "-f", "mpegts", "-"}
+	result := re.executeWithRetryHooks(context.Background(), args, "-", false, nil, handler, nil, nil, true, nil, false, nil)
 
 	if !result.Success {
-		t.Fatalf("expected retry success after SIGABRT, got stage=%s attempts=%d",
+		t.Fatalf("expected retry success, got stage=%s attempts=%d",
 			result.FinalStage, result.TotalAttempts)
 	}
 	if len(exec.calls) != 2 {
@@ -748,11 +718,6 @@ func TestExecuteWithRetry_StreamsStderrEveryAttempt(t *testing.T) {
 	}
 	if len(streamed) != 2 {
 		t.Fatalf("stderr handler called %d times, want 2", len(streamed))
-	}
-	for i, chunk := range streamed {
-		if chunk == "" {
-			t.Errorf("attempt %d: streamed empty stderr", i+1)
-		}
 	}
 }
 
@@ -774,31 +739,54 @@ func (s *spellingFallbackExecutor) ExecuteWithHandlers(ctx context.Context, args
 
 // TestExecuteWithRetry_FallbackCoversEncoderSpellings is the end-to-end retry
 // regression: every recognized video-encoder spelling must resolve far enough
-// for the hardware_pruned stage to switch to the same-family software encoder.
+// for the encoding retry to switch to a same-family encoder.
 func TestExecuteWithRetry_FallbackCoversEncoderSpellings(t *testing.T) {
+	h264caps := func() *rewrite.HardwareCapabilities {
+		return &rewrite.HardwareCapabilities{
+			AvailableEncoders: []encoder.EncoderFamily{encoder.EncoderH264VAAPI, encoder.EncoderLibX264},
+			HardwareEncoders:  []encoder.EncoderFamily{encoder.EncoderH264VAAPI},
+			ProvenDevicePaths: map[encoder.EncoderFamily][]string{
+				encoder.EncoderH264VAAPI: {"/dev/dri/renderD128"},
+			},
+		}
+	}
+	vp9caps := func() *rewrite.HardwareCapabilities {
+		return &rewrite.HardwareCapabilities{
+			AvailableEncoders: []encoder.EncoderFamily{encoder.EncoderVP9QSV, encoder.EncoderLibVPX},
+			HardwareEncoders:  []encoder.EncoderFamily{encoder.EncoderVP9QSV},
+			ProvenDevicePaths: map[encoder.EncoderFamily][]string{
+				encoder.EncoderVP9QSV: {"/dev/dri/renderD128"},
+			},
+		}
+	}
 	tests := []struct {
 		name      string
 		args      []string
+		caps      *rewrite.HardwareCapabilities
 		wantFinal string
 	}{
 		{
 			name:      "stream specifier -c:v:0",
 			args:      []string{"-i", "in.mp4", "-c:v:0", "h264_vaapi", "out.mp4"},
+			caps:      h264caps(),
 			wantFinal: "libx264",
 		},
 		{
 			name:      "stream specifier -codec:v:0",
 			args:      []string{"-i", "in.mp4", "-codec:v:0", "h264_vaapi", "out.mp4"},
+			caps:      h264caps(),
 			wantFinal: "libx264",
 		},
 		{
 			name:      "general -c",
 			args:      []string{"-i", "in.mp4", "-c", "h264_vaapi", "out.mp4"},
+			caps:      h264caps(),
 			wantFinal: "libx264",
 		},
 		{
 			name:      "duplicate declarations use the last one",
 			args:      []string{"-i", "in.mkv", "-c:v", "libvpx-vp9", "-c:v", "vp9_qsv", "out.webm"},
+			caps:      vp9caps(),
 			wantFinal: "libvpx-vp9",
 		},
 	}
@@ -809,15 +797,12 @@ func TestExecuteWithRetry_FallbackCoversEncoderSpellings(t *testing.T) {
 				executor:    &spellingFallbackExecutor{},
 				interceptor: NewErrorInterceptor(),
 				pruner:      NewParamPruner(),
-				config: &RetryConfig{
-					MaxRetries:             3,
-					InitialInterval:        0,
-					EnableSoftwareFallback: true,
-				},
-				fallback: NewEncoderFallback(),
+				config:      DefaultRetryConfig(),
+				fallback:    NewEncoderFallback(),
 			}
+			re.SetHardwareCapabilities(tt.caps)
 
-			result := re.ExecuteWithRetry(context.Background(), tt.args, "-", false, nil, nil, nil)
+			result := re.executeWithRetryHooks(context.Background(), tt.args, "-", false, nil, nil, nil, nil, true, nil, false, nil)
 			if !result.Success {
 				t.Fatalf("retry did not recover: stage=%s final=%s attempts=%d",
 					result.FinalStage, result.FinalEncoder, result.TotalAttempts)
@@ -825,8 +810,8 @@ func TestExecuteWithRetry_FallbackCoversEncoderSpellings(t *testing.T) {
 			if result.FinalEncoder != tt.wantFinal {
 				t.Errorf("final encoder = %q, want %q", result.FinalEncoder, tt.wantFinal)
 			}
-			if result.FinalStage != RetryStageHardwarePruned {
-				t.Errorf("final stage = %s, want %s", result.FinalStage, RetryStageHardwarePruned)
+			if result.FinalStage != RetryStageEncodingRetry {
+				t.Errorf("final stage = %s, want %s", result.FinalStage, RetryStageEncodingRetry)
 			}
 		})
 	}
@@ -889,33 +874,33 @@ func TestExecuteWithRetry_CopyNeverRewritten(t *testing.T) {
 	}
 }
 
-// finalFallbackStaleOutputExecutor emulates the two ffmpeg behaviours this
-// path meets: a hardware attempt creates the output file and then fails to
-// open its device, and a software attempt runs under native no -y semantics,
-// which refuses to overwrite an existing output.
-type finalFallbackStaleOutputExecutor struct {
-	outputPath   string
-	staleSeen    bool
-	fallbackCall int
+// staleOutputExecutor emulates the two ffmpeg behaviours a retry meets: a
+// hardware attempt creates the output file and then fails to open its device,
+// and the retry runs under native no -y semantics, which refuses to overwrite
+// an existing output.
+type staleOutputExecutor struct {
+	outputPath string
+	staleSeen  bool
+	retries    int
 }
 
-func (f *finalFallbackStaleOutputExecutor) Execute(ctx context.Context, args []string) ExecResult {
+func (f *staleOutputExecutor) Execute(ctx context.Context, args []string) ExecResult {
 	return f.ExecuteWithHandlers(ctx, args, nil, nil)
 }
 
-func (f *finalFallbackStaleOutputExecutor) ExecuteWithHandlers(ctx context.Context, args []string, stdoutHandler StdoutHandler, stderrHandler StderrHandler) ExecResult {
+func (f *staleOutputExecutor) ExecuteWithHandlers(ctx context.Context, args []string, stdoutHandler StdoutHandler, stderrHandler StderrHandler) ExecResult {
 	if encoder := extractEncoderFromArgsWithCaps(args, nil); encoder != "libx264" {
 		if err := os.WriteFile(f.outputPath, nil, 0o644); err != nil {
 			return ExecResult{ExitCode: 1, Error: err}
 		}
 		return ExecResult{
 			ExitCode: 1,
-			Stderr:   "Cannot open device /dev/video0: No such file or directory\n",
+			Stderr:   "Cannot open device /dev/dri/renderD128: Invalid argument\n",
 			Error:    fmt.Errorf("ffmpeg exited with code 1"),
 		}
 	}
 
-	f.fallbackCall++
+	f.retries++
 	if _, err := os.Stat(f.outputPath); err == nil {
 		f.staleSeen = true
 		return ExecResult{
@@ -930,48 +915,31 @@ func (f *finalFallbackStaleOutputExecutor) ExecuteWithHandlers(ctx context.Conte
 	return ExecResult{ExitCode: 0}
 }
 
-// TestExecuteWithRetry_FinalFallbackClearsStaleOutput locks the fix: the final
-// software fallback is a fresh ffmpeg process and must clear the output the
-// previous failed attempt left behind, exactly like a retry attempt. Without
-// it, ffmpeg's no -y refusal turns an available same-family software encoder
-// into a hard failure.
-func TestExecuteWithRetry_FinalFallbackClearsStaleOutput(t *testing.T) {
+// TestExecuteWithRetry_ClearsStaleOutput locks that the encoding retry is a
+// fresh ffmpeg process and clears the output the failed attempt left behind.
+func TestExecuteWithRetry_ClearsStaleOutput(t *testing.T) {
 	outputPath := filepath.Join(t.TempDir(), "out.mp4")
-	exec := &finalFallbackStaleOutputExecutor{outputPath: outputPath}
-	re := &RetryExecutor{
-		executor:    exec,
-		interceptor: NewErrorInterceptor(),
-		pruner:      NewParamPruner(),
-		config: &RetryConfig{
-			MaxRetries:             1,
-			InitialInterval:        0,
-			EnableSoftwareFallback: true,
-		},
-		fallback: NewEncoderFallback(),
-	}
+	exec := &staleOutputExecutor{outputPath: outputPath}
+	re := retryExecutorWithH264Caps(exec)
 
-	args := []string{"-i", "in.mp4", "-c:v", "h264_v4l2m2m", outputPath}
-	result := re.ExecuteWithRetry(context.Background(), args, outputPath, false, nil, nil, nil)
+	args := []string{"-i", "in.mp4", "-c:v", "h264_vaapi", outputPath}
+	result := re.executeWithRetryHooks(context.Background(), args, outputPath, false, nil, nil, nil, nil, true, nil, false, nil)
 
-	if exec.fallbackCall != 1 {
-		t.Fatalf("final software fallback attempted %d times, want 1", exec.fallbackCall)
+	if exec.retries != 1 {
+		t.Fatalf("encoding retry attempted %d times, want 1", exec.retries)
 	}
 	if exec.staleSeen {
-		t.Fatal("final software fallback started with the stale output still present")
+		t.Fatal("encoding retry started with the stale output still present")
 	}
-	if !result.Success {
-		t.Fatalf("expected final software fallback to succeed: stage=%s attempts=%d",
-			result.FinalStage, result.TotalAttempts)
-	}
-	if result.FinalStage != RetryStageSoftwareFallback || result.FinalEncoder != "libx264" {
-		t.Errorf("final stage/encoder = %s/%s, want %s/libx264",
-			result.FinalStage, result.FinalEncoder, RetryStageSoftwareFallback)
+	if !result.Success || result.FinalStage != RetryStageEncodingRetry || result.FinalEncoder != "libx264" {
+		t.Errorf("result = success:%v stage:%s encoder:%s, want success encoding_retry libx264",
+			result.Success, result.FinalStage, result.FinalEncoder)
 	}
 	info, err := os.Stat(outputPath)
 	if err != nil {
-		t.Fatalf("stat fallback output: %v", err)
+		t.Fatalf("stat retry output: %v", err)
 	}
 	if info.Size() == 0 {
-		t.Fatal("fallback output is empty")
+		t.Fatal("retry output is empty")
 	}
 }

@@ -756,7 +756,61 @@ func (e *EngineCoordinator) buildRewrittenArgs(originalArgs []string, targetEnco
 		result = insertBeforeOutputPath(result, newParams)
 	}
 
+	// A VAAPI encoder takes hardware surfaces. The device parameter alone does
+	// not convert software frames, so an explicit single-frame probe fails
+	// with "Impossible to convert between the formats" on a node that can
+	// encode; the filter graph must upload the frames.
+	if isVAAPIEncoder(targetEncoder) {
+		result = EnsureVAAPIUploadFilter(result)
+	}
+
 	return result
+}
+
+// isVAAPIEncoder reports whether the encoder needs VAAPI hardware surfaces.
+func isVAAPIEncoder(enc encoder.EncoderFamily) bool {
+	return strings.HasSuffix(string(enc), "_vaapi")
+}
+
+// EnsureVAAPIUploadFilter appends the software-frame upload the VAAPI encoder
+// needs. The user's own filter graph is extended, never replaced (C-73); an
+// explicit hwupload or a hardware-frame decode source is left untouched.
+// A complex filter graph owns the streams, so neither -vf is added nor an
+// existing one edited: ffmpeg refuses a job that mixes simple and complex
+// filtering for the same stream.
+func EnsureVAAPIUploadFilter(args []string) []string {
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-hwaccel_output_format" && i+1 < len(args) && strings.Contains(args[i+1], "vaapi") {
+			return args
+		}
+		if strings.HasPrefix(args[i], "-filter_complex") {
+			return args
+		}
+	}
+	lastFilter := -1
+	for i := 0; i+1 < len(args); i++ {
+		if !isVideoFilterFlag(args[i]) {
+			continue
+		}
+		if strings.Contains(args[i+1], "hwupload") {
+			return args
+		}
+		lastFilter = i
+	}
+	if lastFilter < 0 {
+		return insertBeforeOutputPath(args, []string{"-vf", "format=nv12,hwupload"})
+	}
+	// ffmpeg keeps only the last simple-filter option for a stream, so the
+	// upload is appended to that one instead of an earlier one it cannot
+	// influence.
+	result := append([]string(nil), args...)
+	result[lastFilter+1] = args[lastFilter+1] + ",format=nv12,hwupload"
+	return result
+}
+
+// isVideoFilterFlag reports whether the token selects the video filter graph.
+func isVideoFilterFlag(arg string) bool {
+	return arg == "-vf" || arg == "-filter:v" || strings.HasPrefix(arg, "-filter:v:")
 }
 
 // isBooleanFlagArg reports whether arg ("-flag" form) is a boolean FFmpeg
@@ -791,6 +845,13 @@ func findOutputFilePos(args []string) int {
 		outputPos = i
 	}
 	return outputPos
+}
+
+// InsertBeforeOutputPath inserts tokens immediately before the output path,
+// where ffmpeg applies per-file output options. Callers that build arguments
+// outside the rewrite engine (a retry switching encoders) use the same rule.
+func InsertBeforeOutputPath(args []string, tokens []string) []string {
+	return insertBeforeOutputPath(args, tokens)
 }
 
 // insertBeforeOutputPath inserts toInsert before the output file in args.

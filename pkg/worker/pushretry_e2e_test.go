@@ -46,7 +46,7 @@ if [ "$n" -eq 1 ]; then
   # Connected, then failed before writing any media: no delivery, so a retry
   # is allowed (C-137).
   exec 3>&-
-  echo "Invalid argument" >&2
+  echo "Unknown encoder 'h264_vaapi'" >&2
   exit 1
 fi
 printf 'rffmpeg-push-payload' >&3
@@ -88,7 +88,13 @@ func TestPushRetryReachesJudgedAddressAfterFirstAttemptReleased(t *testing.T) {
 
 	stack := newPushE2EStack(t)
 	w := newFailureMatrixWorker(t, writeFailingThenConnectingFFmpeg(t, t.TempDir()), stack.server.URL, t.TempDir())
+	// The fixture needs one encoding retry; the default helper disables it.
+	w.retryExecutor.config.MaxRetries = 2
 	job := testPushJob(t, stack, "push-retry", target, testUploadID("push-retry"))
+	// A confirmed-unavailable encoder is the C-146 case that retries; the
+	// fixture's own encoder is irrelevant to what this test proves (the retry
+	// must reach a live relay after the first pass released its endpoint).
+	job.Args = []string{"-i", "<INPUT_FILE>", "-c:v", "h264_vaapi", "-f", "flv"}
 
 	runJob(t, w, job)
 
@@ -232,7 +238,7 @@ if ! exec 3<>"/dev/tcp/${host}/${port}"; then
 fi
 if [ "$encoder" != "libx264" ]; then
   exec 3>&-
-  echo "Invalid argument" >&2
+  echo "Unknown encoder '$encoder'" >&2
   exit 1
 fi
 printf 'rffmpeg-software-fallback-payload' >&3

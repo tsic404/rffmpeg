@@ -259,10 +259,10 @@ func newFailureMatrixWorker(t *testing.T, ffmpegPath, serverURL, tmpDir string) 
 	}
 
 	executor := NewExecutor(ffmpegPath, 30*time.Second)
-	retryExecutor := NewRetryExecutor(executor, &RetryConfig{
-		MaxRetries:      1,
-		InitialInterval: 10 * time.Millisecond,
-	})
+	retryConfig := DefaultRetryConfig()
+	retryConfig.MaxRetries = 1
+	retryConfig.InitialInterval = 10 * time.Millisecond
+	retryExecutor := NewRetryExecutor(executor, retryConfig)
 
 	rewriteAdapter := NewRewriteAdapter()
 	rewriteAdapter.config.Enabled = false

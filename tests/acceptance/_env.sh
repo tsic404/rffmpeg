@@ -412,3 +412,38 @@ acceptance_cleanup() {
 }
 
 trap acceptance_cleanup EXIT
+
+# dri_nodes prints every accessible /dev/dri node byte-ascending. These are the
+# VAAPI candidates C-143 covers: render and primary nodes alike.
+dri_nodes() {
+	python3 - <<'PY'
+import glob
+for path in sorted(glob.glob("/dev/dri/renderD*") + glob.glob("/dev/dri/card*")):
+    try:
+        with open(path, "rb"):
+            pass
+    except OSError:
+        continue
+    print(path)
+PY
+}
+
+# ffmpeg_encodes_vaapi <encoder> <node> is the external capability fact the
+# startup probe records: one short synthetic encode on that node.
+ffmpeg_encodes_vaapi() {
+	local encoder="$1" node="$2"
+	ffmpeg -hide_banner -v error -nostats \
+		-vaapi_device "$node" \
+		-f lavfi -i nullsrc=s=320x240:r=30:d=0.2 \
+		-frames:v 1 -c:v "$encoder" -vf format=nv12,hwupload -f null - >/dev/null 2>&1
+}
+
+# attempt_starts <log> prints the C-145 start records, one per launched ffmpeg.
+attempt_starts() {
+	grep -E '^\[rffmpeg\] attempt .*event=start' "$1" || true
+}
+
+# attempt_ends <log> prints the C-145 end records.
+attempt_ends() {
+	grep -E '^\[rffmpeg\] attempt .*event=end' "$1" || true
+}

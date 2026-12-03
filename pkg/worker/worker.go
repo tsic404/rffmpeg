@@ -1027,6 +1027,14 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 	// Build initial args
 	args := BuildArgs(job.Args, inputPaths, executionOutputPath)
 
+	// Which encoder the user asked for, before the rewrite may replace or
+	// upgrade it. C-146 keeps a user-selected encoder across an encoding retry.
+	requestedEncoder := extractEncoderFromArgsWithCaps(args, w.rewriteAdapter.HardwareCapabilities())
+
+	// C-146: a device the user named must not be rewritten when only that
+	// device is unavailable. Check the request, before any worker injection.
+	userDeviceParam := hasUserDeviceParam(job.Args)
+
 	// Apply encoder rewrite based on job.AutoHW flag. The flag is passed per
 	// RewriteArgs call — the shared adapter config must not be mutated per job
 	// because concurrent jobs would clobber each other's auto-hw decision.
@@ -1041,6 +1049,11 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 	// Create progress router to parse stderr for progress/ETA and send periodic updates
 	progressRouter := NewProgressRouter(w.client, job.ID, batcher.StderrHandler())
 	defer progressRouter.Reset()
+
+	// C-145: one record per launched ffmpeg process, numbered across the whole
+	// claim. The retry executor shares this notifier so its retry continues the
+	// numbering.
+	attempts := newAttemptNotifier(w.ID(), job.ClaimedAt, progressRouter.Handler(), batcher.Flush)
 
 	// Seed the parser with the total media duration so percent/ETA are
 	// meaningful from the very first stats line. ffmpeg's stderr
@@ -1132,6 +1145,8 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 		return
 	}
 	args = rewrittenArgs
+	encoderAutoSelected := requestedEncoder == "" ||
+		requestedEncoder != extractEncoderFromArgsWithCaps(args, w.rewriteAdapter.HardwareCapabilities())
 	// Streaming (stdout) output cannot be seeked by muxers like mp4/mov.
 	// Inject fragmented-output flags so the requested container still works
 	// instead of failing inside ffmpeg with "muxer does not support non
@@ -1299,10 +1314,15 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 	// boundary through ExecuteWithRetry.
 	execute := func(attemptCtx context.Context, attemptArgs []string) ExecResult {
 		progressRouter.StartAttempt()
+		attempts.Start("initial", false, attemptArgs)
+		var result ExecResult
 		if job.StreamingOutput {
-			return w.executor.ExecuteWithHandlers(attemptCtx, attemptArgs, stdoutHandler, progressRouter.Handler())
+			result = w.executor.ExecuteWithHandlers(attemptCtx, attemptArgs, stdoutHandler, progressRouter.Handler())
+		} else {
+			result = w.executor.ExecuteWithStderrHandler(attemptCtx, attemptArgs, progressRouter.Handler())
 		}
-		return w.executor.ExecuteWithStderrHandler(attemptCtx, attemptArgs, progressRouter.Handler())
+		attempts.End("initial", result)
+		return result
 	}
 
 	// startPushExecution prepares one ffmpeg process of a push job: its relay,
@@ -1559,7 +1579,7 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 			}
 
 			// Notify about retry attempt
-			notification := fmt.Sprintf("[RETRY] Initial attempt failed (%s), starting multi-stage retry", intercepted.FFmpegError.Type)
+			notification := fmt.Sprintf("[RETRY] Initial attempt failed (%s), evaluating the single encoding retry", intercepted.FFmpegError.Type)
 			log.Printf("%s", notification)
 			progressRouter.Handler()(notification + "\n")
 
@@ -1625,7 +1645,7 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 					},
 				}
 			}
-			retryResult := w.retryExecutor.executeWithRetryHooks(execCtx, retryArgs, executionOutputPath, networkOutput, stdoutHandler, progressRouter.Handler(), progressRouter.StartAttempt, retryHooks)
+			retryResult := w.retryExecutor.executeWithRetryHooks(execCtx, retryArgs, executionOutputPath, networkOutput, stdoutHandler, progressRouter.Handler(), progressRouter.StartAttempt, retryHooks, encoderAutoSelected, attempts, userDeviceParam, &priorAttempt{attempts: attempts.Count(), result: result, intercepted: intercepted})
 			if retryResult.BeginError != nil {
 				jobFailed = true
 				w.reportInfraFailure(job.ID, 1, retryResult.BeginError.Error())
@@ -1774,6 +1794,11 @@ uploadOutput:
 	// short of 100% (common for fast/short encodes that finish between
 	// stats ticks). Bypasses the router's throttle — the job is done.
 	progressRouter.SendFinal()
+
+	// The attempt records and the ffmpeg tail must reach the job stream before
+	// the terminal status: the server rejects stderr after a terminal update
+	// (409), which would drop the end record for a fast job.
+	flushStderr()
 
 	// Report success
 	if err := w.client.UpdateJobWithFailure(job.ID, protocol.JobStatusCompleted, result.ExitCode, "", cached, "", "", w.takePushList(job.ID)...); err != nil {
