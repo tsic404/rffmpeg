@@ -1486,7 +1486,7 @@ func TestOutputFormat_FiltersVsFfmpeg(t *testing.T) {
 	}
 }
 
-func TestOutputFormat_P2Buildconf(t *testing.T) {
+func TestBuildconf__printsConfigurationLines(t *testing.T) {
 	output := captureStdout(func() {
 		exitCode := runLocalFfmpegInfo("-buildconf")
 		if exitCode != ExitSuccess {
@@ -1508,7 +1508,7 @@ func TestOutputFormat_P2Buildconf(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Log("no 'configuration' line found in buildconf, but output is non-empty")
+		t.Error("no 'configuration' line found in buildconf output")
 	}
 }
 

@@ -185,9 +185,9 @@ func TestFFmpegInfo_DecoderNames(t *testing.T) {
 	}
 }
 
-// TestFFmpegProbe_Integration tests against actual ffmpeg binary
+// TestFFmpegProbe__reportsVersionEncodersAndDecoders tests against actual ffmpeg binary
 // This test will be skipped if ffmpeg is not available
-func TestFFmpegProbe_Integration(t *testing.T) {
+func TestFFmpegProbe__reportsVersionEncodersAndDecoders(t *testing.T) {
 	probe := NewFFmpegProbe("ffmpeg")
 
 	ctx := context.Background()

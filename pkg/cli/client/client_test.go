@@ -1244,14 +1244,14 @@ func TestDrainAndClose(t *testing.T) {
 	}
 }
 
-// TestLargeFileUploadIntegration tests the complete client-side chunked upload
+// TestChunkedUpload__acceptsLargeFile tests the complete client-side chunked upload
 // flow for a large file against the lightweight mock server. It deliberately
 // avoids the full server stack (db, storage, handlers): the storage layer
 // materializes every chunk plus the assembled file on disk, which on a
 // quota-limited tmpfs (local dev) can exhaust space that a CI runner's larger
 // disk never touches. The lightweight mock streams chunks to io.Discard and
 // still exercises the client's real init -> chunk -> complete path.
-func TestLargeFileUploadIntegration(t *testing.T) {
+func TestChunkedUpload__acceptsLargeFile(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
 	}

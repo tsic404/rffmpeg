@@ -11,8 +11,8 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 )
 
-// TestIntegration_AuthFlow tests the complete auth flow similar to main.go setup
-func TestIntegration_AuthFlow(t *testing.T) {
+// TestAuthMiddleware__allowsHealthButRequiresTokenElsewhere tests the complete auth flow similar to main.go setup
+func TestAuthMiddleware__allowsHealthButRequiresTokenElsewhere(t *testing.T) {
 	// Setup router exactly like main.go
 	r := chi.NewRouter()
 	r.Use(middleware.Logger)
@@ -131,10 +131,10 @@ func TestIntegration_AuthFlow(t *testing.T) {
 	})
 }
 
-// TestIntegration_NoAuthToken tests that a server started without an auth token
+// TestEmptyConfiguredToken__rejectsEveryRequest tests that a server started without an auth token
 // rejects all API requests (fail closed), including requests with no
 // Authorization header.
-func TestIntegration_NoAuthToken(t *testing.T) {
+func TestEmptyConfiguredToken__rejectsEveryRequest(t *testing.T) {
 	// Setup router without auth token, exactly like main.go (middleware is
 	// always installed; the empty token makes it reject everything)
 	r := chi.NewRouter()

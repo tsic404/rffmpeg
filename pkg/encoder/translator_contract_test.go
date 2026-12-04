@@ -5,13 +5,13 @@ import (
 	"testing"
 )
 
-// Acceptance tests for: parameter translation engine must never
+// Contract unit tests for: the parameter translation engine must never
 // silently drop user parameters, emit illegal values, or combine mutually
 // exclusive rate-control options.
 
 // AC 1: a failed crf conversion keeps the original -crf parameter in the
 // output and produces a warning instead of silently dropping it.
-func TestAcceptance_FailedCRFKeepsOriginalParam(t *testing.T) {
+func TestFailedCRFConversion__keepsOriginalParamAndWarns(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	// Non-numeric CRF makes the VAAPI quality converter fail.
@@ -43,7 +43,7 @@ func TestAcceptance_FailedCRFKeepsOriginalParam(t *testing.T) {
 
 // AC 2: crf="" must not yield quality=100; it errors and is skipped with a
 // warning.
-func TestAcceptance_EmptyCRFDoesNotProduceQuality100(t *testing.T) {
+func TestEmptyCRF__producesNoQualityAndWarns(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	result, err := translator.Translate(EncoderLibX264, EncoderH264VAAPI, map[string]string{"crf": ""})
@@ -67,7 +67,7 @@ func TestAcceptance_EmptyCRFDoesNotProduceQuality100(t *testing.T) {
 // Review fix 2: a parameter explicitly declared unsupported by the target
 // (NameTranslations "" entry, e.g. tune -> h264_qsv) is DROPPED with a
 // warning; only truly unknown parameters pass through.
-func TestAcceptance_DeclaredUnsupportedParamDropped(t *testing.T) {
+func TestDeclaredUnsupportedParam__droppedWithWarning(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	result, err := translator.Translate(EncoderLibX264, EncoderH264QSV,
@@ -96,7 +96,7 @@ func TestAcceptance_DeclaredUnsupportedParamDropped(t *testing.T) {
 
 // Review fix 1: SVT-AV1 preset values outside 0-13 are rejected via the
 // Failed path — never passed through as illegal av1_nvenc values.
-func TestAcceptance_SVTAV1PresetOutOfRangeRejected(t *testing.T) {
+func TestSVTAV1OutOfRangePreset__rejected(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	for _, preset := range []string{"14", "-1", "99"} {
@@ -135,7 +135,7 @@ func TestParseIntValueRejectsEmptyAndOverflow(t *testing.T) {
 
 // AC 3: SVT-AV1 numeric preset 8 maps to a legal av1_nvenc p-preset, and the
 // speed parameter has a translation channel.
-func TestAcceptance_SVTAV1PresetAndSpeedToNVENC(t *testing.T) {
+func TestSVTAV1NumericPreset__becomesLegalNVENCPreset(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	// preset and speed both target the av1_nvenc "preset" flag; when both
@@ -162,7 +162,7 @@ func TestAcceptance_SVTAV1PresetAndSpeedToNVENC(t *testing.T) {
 
 // AC 4: in a three-stage chain, a parameter skipped at an intermediate stage
 // still reaches the final command.
-func TestAcceptance_ChainPreservesSkippedParams(t *testing.T) {
+func TestChainedTranslation__preservesIntermediateSkippedParam(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	// look_ahead has a rule for x264->QSV but no channel on NVENC; the QSV
@@ -182,7 +182,7 @@ func TestAcceptance_ChainPreservesSkippedParams(t *testing.T) {
 }
 
 // AC 5a: cross-codec profile is not passed through verbatim.
-func TestAcceptance_CrossCodecProfileNotPassedThrough(t *testing.T) {
+func TestCrossCodecProfile__notPassedThrough(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	result, err := translator.Translate(EncoderLibX264, EncoderVP9VAAPI, map[string]string{"profile": "high"})
@@ -196,7 +196,7 @@ func TestAcceptance_CrossCodecProfileNotPassedThrough(t *testing.T) {
 }
 
 // AC 5b: same-codec profile still passes through.
-func TestAcceptance_SameCodecProfilePassesThrough(t *testing.T) {
+func TestSameCodecProfile__passesThrough(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	result, err := translator.Translate(EncoderLibX264, EncoderH264NVENC, map[string]string{"profile": "high"})
@@ -210,7 +210,7 @@ func TestAcceptance_SameCodecProfilePassesThrough(t *testing.T) {
 }
 
 // AC 5c: a config referencing an unknown converter name fails loudly.
-func TestAcceptance_BadConverterRefReturnsError(t *testing.T) {
+func TestUnknownConverterRef__returnsError(t *testing.T) {
 	config := &MappingConfig{
 		FamilyMappings: map[string]string{"libx264": "h264"},
 		ParameterTranslations: map[string][]ParameterRuleConfig{
@@ -233,7 +233,7 @@ func TestAcceptance_BadConverterRefReturnsError(t *testing.T) {
 }
 
 // AC 6: user-supplied cq and injected rc=constqp never appear together.
-func TestAcceptance_RcNotInjectedWithUserQualityCarrier(t *testing.T) {
+func TestUserQualityCarrier__suppressesRCInjection(t *testing.T) {
 	translator := NewDefaultParameterTranslator(WithHardwareParamInjection(true))
 
 	result, err := translator.Translate(EncoderLibX264, EncoderH264NVENC, map[string]string{"crf": "23"})

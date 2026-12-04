@@ -75,7 +75,7 @@ type ownershipBundle struct {
 	handler *handlers.Handler
 }
 
-func TestStaleOwnerTerminalUpdateRejectedEndToEnd(t *testing.T) {
+func TestStaleWorkerTerminalUpdate__returns409AndKeepsOwner(t *testing.T) {
 	bundle, cleanup := setupOwnershipTest(t)
 	defer cleanup()
 	database := bundle.db

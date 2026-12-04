@@ -7,8 +7,8 @@ import (
 
 // Integration tests for ParameterTranslator with mapping table
 
-// TestIntegration_FullH264Translation tests a complete H.264 parameter translation scenario.
-func TestIntegration_FullH264Translation(t *testing.T) {
+// TestH264Translation__mapsAllParametersAndSuppressesRC tests a complete H.264 parameter translation scenario.
+func TestH264Translation__mapsAllParametersAndSuppressesRC(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	// Simulate real-world H.264 encoding parameters
@@ -52,8 +52,8 @@ func TestIntegration_FullH264Translation(t *testing.T) {
 
 }
 
-// TestIntegration_FullHEVCTranslation tests a complete HEVC parameter translation scenario.
-func TestIntegration_FullHEVCTranslation(t *testing.T) {
+// TestHEVCTranslation__mapsCRFPresetAndProfile tests a complete HEVC parameter translation scenario.
+func TestHEVCTranslation__mapsCRFPresetAndProfile(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	params := map[string]string{
@@ -74,8 +74,8 @@ func TestIntegration_FullHEVCTranslation(t *testing.T) {
 	verifyTranslation(t, result, "profile", "main10", "profile should be preserved")
 }
 
-// TestIntegration_VP9Translation tests VP9 parameter translation.
-func TestIntegration_VP9Translation(t *testing.T) {
+// TestVP9Translation__scalesCRFToQuality tests VP9 parameter translation.
+func TestVP9Translation__scalesCRFToQuality(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	params := map[string]string{
@@ -95,8 +95,8 @@ func TestIntegration_VP9Translation(t *testing.T) {
 	}
 }
 
-// TestIntegration_AV1Translation tests AV1 parameter translation.
-func TestIntegration_AV1Translation(t *testing.T) {
+// TestAV1Translation__mapsCRFPresetToNVENC tests AV1 parameter translation.
+func TestAV1Translation__mapsCRFPresetToNVENC(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	params := map[string]string{
@@ -115,8 +115,8 @@ func TestIntegration_AV1Translation(t *testing.T) {
 	verifyTranslation(t, result, "preset", "p6", "medium preset should be p6")
 }
 
-// TestIntegration_ChainedTranslation tests multi-level chained translation.
-func TestIntegration_ChainedTranslation(t *testing.T) {
+// TestChainedTranslation__landsOnFinalTargetEncoder tests multi-level chained translation.
+func TestChainedTranslation__landsOnFinalTargetEncoder(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	// Test chain: libx264 -> h264_nvenc -> h264_qsv
@@ -144,8 +144,8 @@ func TestIntegration_ChainedTranslation(t *testing.T) {
 	}
 }
 
-// TestIntegration_ValidationAndNormalization tests parameter validation and normalization.
-func TestIntegration_ValidationAndNormalization(t *testing.T) {
+// TestParameterValidation__rejectsOutOfRangeAndNormalizesNames tests parameter validation and normalization.
+func TestParameterValidation__rejectsOutOfRangeAndNormalizesNames(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	// Test with out-of-range values
@@ -182,8 +182,8 @@ func TestIntegration_ValidationAndNormalization(t *testing.T) {
 	}
 }
 
-// TestIntegration_AllEncoderPairs tests translation for all registered encoder pairs.
-func TestIntegration_AllEncoderPairs(t *testing.T) {
+// TestEveryEncoderPair__translatesToExpectedParams tests translation for all registered encoder pairs.
+func TestEveryEncoderPair__translatesToExpectedParams(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	// Define test cases for different encoder pairs
@@ -259,8 +259,8 @@ func TestIntegration_AllEncoderPairs(t *testing.T) {
 	}
 }
 
-// TestIntegration_ErrorHandling tests error handling scenarios.
-func TestIntegration_ErrorHandling(t *testing.T) {
+// TestUnknownSourceOrShortChain__returnsError tests error handling scenarios.
+func TestUnknownSourceOrShortChain__returnsError(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	// Test with unregistered encoder
@@ -276,8 +276,8 @@ func TestIntegration_ErrorHandling(t *testing.T) {
 	}
 }
 
-// TestIntegration_AuditTrail tests that audit records are correctly generated.
-func TestIntegration_AuditTrail(t *testing.T) {
+// TestTranslation__recordsAuditForEachParameter tests that audit records are correctly generated.
+func TestTranslation__recordsAuditForEachParameter(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	params := map[string]string{
@@ -313,8 +313,8 @@ func TestIntegration_AuditTrail(t *testing.T) {
 	}
 }
 
-// TestIntegration_HardwareParamInjection tests hardware-specific parameter injection.
-func TestIntegration_HardwareParamInjection(t *testing.T) {
+// TestHardwareParamInjection__followsUserQualityCarrier tests hardware-specific parameter injection.
+func TestHardwareParamInjection__followsUserQualityCarrier(t *testing.T) {
 	translator := NewDefaultParameterTranslator(WithHardwareParamInjection(true))
 
 	// Test NVENC hardware params: no user quality carrier, so rc=constqp
@@ -350,8 +350,8 @@ func TestIntegration_HardwareParamInjection(t *testing.T) {
 	}
 }
 
-// TestIntegration_SupportedTranslations tests GetSupportedTranslations.
-func TestIntegration_SupportedTranslations(t *testing.T) {
+// TestSupportedTranslations__includesLibx264AsSource tests GetSupportedTranslations.
+func TestSupportedTranslations__includesLibx264AsSource(t *testing.T) {
 	translator := NewDefaultParameterTranslator()
 
 	// Get encoders that can translate to h264_nvenc
@@ -376,8 +376,8 @@ func TestIntegration_SupportedTranslations(t *testing.T) {
 	}
 }
 
-// TestIntegration_StrictMode tests strict mode behavior.
-func TestIntegration_StrictMode(t *testing.T) {
+// TestUnknownParameter__preservedWithWarningInBothModes tests strict mode behavior.
+func TestUnknownParameter__preservedWithWarningInBothModes(t *testing.T) {
 	// Test with strict mode disabled (default)
 	translator := NewDefaultParameterTranslator(WithStrictMode(false))
 
@@ -405,12 +405,31 @@ func TestIntegration_StrictMode(t *testing.T) {
 	// Test with strict mode enabled
 	translator = NewDefaultParameterTranslator(WithStrictMode(true))
 
-	// Translation should still succeed (unknown params are skipped, not errors)
+	// Strict mode only turns translation failures into errors; a parameter
+	// with no rule is still preserved and warned about, not dropped.
+	result, err = translator.Translate(EncoderLibX264, EncoderH264NVENC, map[string]string{"unknown_param": "value"})
+	if err != nil {
+		t.Errorf("Translation should succeed in strict mode: %v", err)
+	}
+	if v, exists := result.TranslatedParams["unknown_param"]; !exists || v != "value" {
+		t.Errorf("Unknown parameter should be preserved in strict mode, got value %q exists=%v", v, exists)
+	}
+	found = false
+	for _, w := range result.Warnings {
+		if strings.Contains(w, "unknown_param") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Error("Expected a warning mentioning unknown_param in strict mode")
+	}
+
+	// A known parameter still translates under strict mode.
 	result, err = translator.Translate(EncoderLibX264, EncoderH264NVENC, map[string]string{"crf": "23"})
 	if err != nil {
 		t.Errorf("Translation should succeed: %v", err)
 	}
-
 	if result.TranslatedParams["cq"] != "23" {
 		t.Errorf("Expected cq=23, got %s", result.TranslatedParams["cq"])
 	}
