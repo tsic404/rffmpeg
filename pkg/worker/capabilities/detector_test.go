@@ -478,9 +478,9 @@ func TestDetector_Detect_ProbeError(t *testing.T) {
 	}
 }
 
-// TestDetector_Detect_P0P1Fields verifies that P0/P1 raw text fields are propagated
+// TestDetectorReport__carriesRawFFmpegCapabilityText verifies that P0/P1 raw text fields are propagated
 // correctly from the probe result to the WorkerCapabilities.
-func TestDetector_Detect_P0P1Fields(t *testing.T) {
+func TestDetectorReport__carriesRawFFmpegCapabilityText(t *testing.T) {
 	probe := &mockFFmpegProber{
 		info: &FFmpegInfo{
 			Version: "ffmpeg version 6.0",

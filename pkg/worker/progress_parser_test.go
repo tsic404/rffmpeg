@@ -426,12 +426,12 @@ func TestProgressParser_ETACertifiedForInputSideTrim(t *testing.T) {
 	}
 }
 
-// TestProgressParser_ETAAvailabilityOnAcceptanceJob pins the other half of the
+// TestProgressParser__rendersAccurateETASamplesForAcceptanceTimeline pins the other half of the
 // contract: suppression must not swallow the tail so completely that the
 // acceptance script stops asserting anything. At the throughput the QA
 // harness measured, the estimate has to stay available well inside the last
 // ten seconds — the script needs three numeric samples there.
-func TestProgressParser_ETAAvailabilityOnAcceptanceJob(t *testing.T) {
+func TestProgressParser__rendersAccurateETASamplesForAcceptanceTimeline(t *testing.T) {
 	tl := encoderTimeline{
 		durationSeconds:   120,
 		rate:              5.68,

@@ -822,7 +822,7 @@ func TestH264CommonMapping_ValueConversion_LevelNormalization(t *testing.T) {
 	}
 }
 
-func TestH264CommonMapping_Integration_WithEncoderMapping(t *testing.T) {
+func TestH264CommonMapping__coversDefaultMappingEncoders(t *testing.T) {
 	// Test that H264CommonMapping integrates with the base EncoderMapping
 	baseMapping := DefaultMapping()
 	h264Mapping := NewH264CommonMapping()
@@ -833,15 +833,30 @@ func TestH264CommonMapping_Integration_WithEncoderMapping(t *testing.T) {
 		t.Error("DefaultMapping should have H.264 encoders")
 	}
 
-	// Verify that H264CommonMapping covers the same encoders
+	// Every encoder H264CommonMapping declares must be registered in the base
+	// mapping as H.264.
 	h264Supported := h264Mapping.GetSupportedEncoders()
+	covered := make(map[EncoderFamily]bool, len(h264Supported))
 	for _, enc := range h264Supported {
+		covered[enc] = true
 		format, exists := baseMapping.GetCodecFormat(enc)
 		if !exists {
 			t.Errorf("H264CommonMapping encoder %s not found in base mapping", enc)
 		}
 		if format != CodecH264 {
 			t.Errorf("H264CommonMapping encoder %s has wrong codec format: %v", enc, format)
+		}
+	}
+
+	// Reverse direction: every H.264 encoder the base mapping registers must be
+	// handled — either covered by H264CommonMapping or carrying explicit
+	// translation rules from libx264. libx264 is the source, not a target.
+	for _, enc := range h264Encoders {
+		if enc == EncoderLibX264 || covered[enc] {
+			continue
+		}
+		if !baseMapping.CanTranslate(EncoderLibX264, enc) {
+			t.Errorf("H.264 encoder %s is neither covered by H264CommonMapping nor translatable from libx264 in the base mapping", enc)
 		}
 	}
 }

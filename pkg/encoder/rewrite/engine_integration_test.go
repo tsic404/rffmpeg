@@ -10,8 +10,8 @@ import (
 	"github.com/tsic404/rffmpeg/pkg/encoder"
 )
 
-// TestEndToEnd_AllScenarios tests all 6 rewrite scenarios end-to-end.
-func TestEndToEnd_AllScenarios(t *testing.T) {
+// TestRewriteScenarios__produceExpectedEncoderAndArgs tests all 6 rewrite scenarios end-to-end.
+func TestRewriteScenarios__produceExpectedEncoderAndArgs(t *testing.T) {
 	tests := []struct {
 		name             string
 		request          *EncoderRewriteRequest
@@ -203,8 +203,8 @@ func TestEndToEnd_AllScenarios(t *testing.T) {
 	}
 }
 
-// TestEndToEnd_Performance verifies that single rewrite completes within 10ms.
-func TestEndToEnd_Performance(t *testing.T) {
+// TestRewrite__completesWithinTenMilliseconds verifies that single rewrite completes within 10ms.
+func TestRewrite__completesWithinTenMilliseconds(t *testing.T) {
 	engine := NewEngineCoordinator()
 
 	request := &EncoderRewriteRequest{
@@ -246,8 +246,8 @@ func TestEndToEnd_Performance(t *testing.T) {
 	}
 }
 
-// TestEndToEnd_ContextCancellation tests that context cancellation is handled properly.
-func TestEndToEnd_ContextCancellation(t *testing.T) {
+// TestCancelledRewriteContext__returnsError tests that context cancellation is handled properly.
+func TestCancelledRewriteContext__returnsError(t *testing.T) {
 	engine := NewEngineCoordinator()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -266,8 +266,8 @@ func TestEndToEnd_ContextCancellation(t *testing.T) {
 	}
 }
 
-// TestEndToEnd_ConcurrentRewrites tests concurrent rewrite operations.
-func TestEndToEnd_ConcurrentRewrites(t *testing.T) {
+// TestConcurrentRewrites__succeedWithoutError tests concurrent rewrite operations.
+func TestConcurrentRewrites__succeedWithoutError(t *testing.T) {
 	engine := NewEngineCoordinator()
 
 	// Run multiple concurrent rewrites
@@ -307,8 +307,8 @@ func TestEndToEnd_ConcurrentRewrites(t *testing.T) {
 	}
 }
 
-// TestEndToEnd_ComplexScenario tests a complex real-world scenario.
-func TestEndToEnd_ComplexScenario(t *testing.T) {
+// TestQSVRequestOnNVENCHost__translatesAndRewritesToNVENC tests a complex real-world scenario.
+func TestQSVRequestOnNVENCHost__translatesAndRewritesToNVENC(t *testing.T) {
 	engine := NewEngineCoordinator()
 
 	// Set up a mock translator that returns translated params
@@ -398,10 +398,10 @@ func TestEndToEnd_ComplexScenario(t *testing.T) {
 	}
 }
 
-// TestEndToEnd_ParamsToFilter tests that the full Rewrite pipeline correctly
+// TestVAAPIAutoHW__filtersTranslatedParamsAndKeepsUnsupported tests that the full Rewrite pipeline correctly
 // filters translated params while preserving non-translated params.
 // This uses the real TranslatorAdapter (via NewEngineCoordinator).
-func TestEndToEnd_ParamsToFilter(t *testing.T) {
+func TestVAAPIAutoHW__filtersTranslatedParamsAndKeepsUnsupported(t *testing.T) {
 	engine := NewEngineCoordinator()
 
 	// Scenario: libx264 -> h264_vaapi with --auto-hw
@@ -490,10 +490,10 @@ func TestEndToEnd_ParamsToFilter(t *testing.T) {
 	}
 }
 
-// TestEndToEnd_ParamsToFilter_NVENC tests the filter behavior for NVENC target.
+// TestNVENCAutoHW__filtersAllTranslatedParams tests the filter behavior for NVENC target.
 // For NVENC, both crf->cq and preset mapping are supported, so all original
 // params should be filtered.
-func TestEndToEnd_ParamsToFilter_NVENC(t *testing.T) {
+func TestNVENCAutoHW__filtersAllTranslatedParams(t *testing.T) {
 	engine := NewEngineCoordinator()
 
 	request := &EncoderRewriteRequest{
@@ -578,11 +578,11 @@ func TestEndToEnd_ParamsToFilter_NVENC(t *testing.T) {
 	}
 }
 
-// TestRewrite_ParamFateNotification pins the transparency contract of an
+// TestParamFateLine__reportsEachUserParam pins the transparency contract of an
 // auto-hw upgrade: the user's encoder parameters are reported in their
 // post-translation form, and a parameter the target encoder cannot carry is
 // called out instead of vanishing with the encoder change.
-func TestRewrite_ParamFateNotification(t *testing.T) {
+func TestParamFateLine__reportsEachUserParam(t *testing.T) {
 	tests := []struct {
 		name     string
 		target   encoder.EncoderFamily
@@ -659,9 +659,9 @@ func TestRewrite_ParamFateNotification(t *testing.T) {
 	}
 }
 
-// TestRewrite_NoParamFateReportWithoutUserParams guards the noise budget: a
+// TestNoUserParams__noParamFateLine guards the noise budget: a
 // rewrite with no user encoder parameters reports only the encoder change.
-func TestRewrite_NoParamFateReportWithoutUserParams(t *testing.T) {
+func TestNoUserParams__noParamFateLine(t *testing.T) {
 	engine := NewEngineCoordinator()
 
 	response, err := engine.Rewrite(context.Background(), &EncoderRewriteRequest{

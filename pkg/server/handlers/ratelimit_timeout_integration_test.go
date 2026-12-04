@@ -218,7 +218,7 @@ func submitJobWithAuth(t *testing.T, router *chi.Mux, fileID string) *httptest.R
 // 7.2 Rate Limit Integration Tests
 // =============================================================================
 
-func TestIntegration_RateLimit_BasicExceeded(t *testing.T) {
+func TestRateLimit__rejectsSubmissionBeyondLimit(t *testing.T) {
 	_, router, cleanup := setupTestWithRateLimit(t, 2)
 	defer cleanup()
 
@@ -255,7 +255,7 @@ func TestIntegration_RateLimit_BasicExceeded(t *testing.T) {
 	}
 }
 
-func TestIntegration_RateLimit_ConcurrentSubmissions(t *testing.T) {
+func TestConcurrentSubmissions__admitAtMostLimit(t *testing.T) {
 	_, router, setupCleanup := setupTestWithRateLimit(t, 3)
 	defer setupCleanup()
 
@@ -293,7 +293,7 @@ func TestIntegration_RateLimit_ConcurrentSubmissions(t *testing.T) {
 	}
 }
 
-func TestIntegration_RateLimit_ReleaseSlotOnCompletion(t *testing.T) {
+func TestCompletedJob__releasesRateLimitSlot(t *testing.T) {
 	h, router, cleanup := setupTestWithRateLimit(t, 1)
 	defer cleanup()
 
@@ -336,7 +336,7 @@ func TestIntegration_RateLimit_ReleaseSlotOnCompletion(t *testing.T) {
 	}
 }
 
-func TestIntegration_RateLimit_ReleaseSlotOnCancel(t *testing.T) {
+func TestCancelledJob__releasesRateLimitSlot(t *testing.T) {
 	_, router, cleanup := setupTestWithRateLimit(t, 1)
 	defer cleanup()
 
@@ -368,7 +368,7 @@ func TestIntegration_RateLimit_ReleaseSlotOnCancel(t *testing.T) {
 	}
 }
 
-func TestIntegration_RateLimit_RollbackOnFailure(t *testing.T) {
+func TestRejectedSubmission__releasesRateLimitSlot(t *testing.T) {
 	_, router, cleanup := setupTestWithRateLimit(t, 2)
 	defer cleanup()
 
@@ -399,11 +399,11 @@ func TestIntegration_RateLimit_RollbackOnFailure(t *testing.T) {
 	}
 }
 
-// TestIntegration_RateLimit_ProbeFailureReleasesOnlyItsOwnSlot verifies that a
+// TestRejectedProbe__releasesOnlyItsOwnSlot verifies that a
 // rejected probe releases exactly the slot it reserved. A second release would
 // free the slot of a job that is still active and let this client submit past
 // --max-concurrent-jobs-per-client.
-func TestIntegration_RateLimit_ProbeFailureReleasesOnlyItsOwnSlot(t *testing.T) {
+func TestRejectedProbe__releasesOnlyItsOwnSlot(t *testing.T) {
 	h, router, cleanup := setupTestWithRateLimit(t, 2)
 	defer cleanup()
 
@@ -446,7 +446,7 @@ func TestIntegration_RateLimit_ProbeFailureReleasesOnlyItsOwnSlot(t *testing.T) 
 	}
 }
 
-func TestIntegration_RateLimit_ThrottleResponse(t *testing.T) {
+func TestRateLimitedSubmit__returns429WithRetryIn(t *testing.T) {
 	_, router, cleanup := setupTestWithRateLimit(t, 1)
 	defer cleanup()
 
@@ -489,10 +489,10 @@ func TestIntegration_RateLimit_ThrottleResponse(t *testing.T) {
 // 7.3 Timeout Integration Tests
 // =============================================================================
 
-// TestIntegration_Timeout_BasicDetection verifies that GetTimedOutJobs correctly
+// TestTimedOutJob__rescheduledToPending verifies that GetTimedOutJobs correctly
 // detects jobs that have exceeded the timeout window, and RescheduleJob resets
 // them to pending.
-func TestIntegration_Timeout_BasicDetection(t *testing.T) {
+func TestTimedOutJob__rescheduledToPending(t *testing.T) {
 	database, err := db.New(":memory:")
 	if err != nil {
 		t.Fatalf("Failed to create database: %v", err)
@@ -565,9 +565,9 @@ func TestIntegration_Timeout_BasicDetection(t *testing.T) {
 	}
 }
 
-// TestIntegration_Timeout_ConcurrentTimeouts verifies that multiple timed-out
+// TestConcurrentTimedOutJobs__allRescheduled verifies that multiple timed-out
 // jobs are all correctly detected by GetTimedOutJobs in a single query.
-func TestIntegration_Timeout_ConcurrentTimeouts(t *testing.T) {
+func TestConcurrentTimedOutJobs__allRescheduled(t *testing.T) {
 	database, err := db.New(":memory:")
 	if err != nil {
 		t.Fatalf("Failed to create database: %v", err)
@@ -653,9 +653,9 @@ func TestIntegration_Timeout_ConcurrentTimeouts(t *testing.T) {
 	}
 }
 
-// TestIntegration_Timeout_NonTimedOutJobsUntouched verifies that jobs within
+// TestNonTimedOutJobs__notSelected verifies that jobs within
 // the timeout window are not returned by GetTimedOutJobs.
-func TestIntegration_Timeout_NonTimedOutJobsUntouched(t *testing.T) {
+func TestNonTimedOutJobs__notSelected(t *testing.T) {
 	database, err := db.New(":memory:")
 	if err != nil {
 		t.Fatalf("Failed to create database: %v", err)
@@ -680,9 +680,9 @@ func TestIntegration_Timeout_NonTimedOutJobsUntouched(t *testing.T) {
 	}
 }
 
-// TestIntegration_Timeout_MixedJobsInPool verifies that only timed-out jobs are
+// TestMixedJobPool__reschedulesOnlyExpiredJob verifies that only timed-out jobs are
 // detected while non-timed-out jobs in the same pool are left alone.
-func TestIntegration_Timeout_MixedJobsInPool(t *testing.T) {
+func TestMixedJobPool__reschedulesOnlyExpiredJob(t *testing.T) {
 	database, err := db.New(":memory:")
 	if err != nil {
 		t.Fatalf("Failed to create database: %v", err)
@@ -729,11 +729,11 @@ func TestIntegration_Timeout_MixedJobsInPool(t *testing.T) {
 	}
 }
 
-// TestIntegration_Timeout_SchedulerDetectionAndReschedule verifies the full
+// TestSchedulerTimeoutSweep__requeuesJobToWorker verifies the full
 // scheduler cycle: timeout detection -> reschedule -> re-assignment to idle worker.
 // This tests that the scheduler loop correctly picks up timed-out jobs and
 // re-schedules them (jobs cycle through pending -> queued -> running).
-func TestIntegration_Timeout_SchedulerDetectionAndReschedule(t *testing.T) {
+func TestSchedulerTimeoutSweep__requeuesJobToWorker(t *testing.T) {
 	_, _, database, sched, cleanup := setupTestWithScheduler(t, 1*time.Second)
 	defer cleanup()
 
@@ -780,9 +780,9 @@ func TestIntegration_Timeout_SchedulerDetectionAndReschedule(t *testing.T) {
 	}
 }
 
-// TestIntegration_Timeout_PendingJobsIgnored verifies that pending jobs
+// TestPendingJob__notTimedOut verifies that pending jobs
 // (never started) are not affected by timeout detection.
-func TestIntegration_Timeout_PendingJobsIgnored(t *testing.T) {
+func TestPendingJob__notTimedOut(t *testing.T) {
 	database, err := db.New(":memory:")
 	if err != nil {
 		t.Fatalf("Failed to create database: %v", err)
@@ -807,9 +807,9 @@ func TestIntegration_Timeout_PendingJobsIgnored(t *testing.T) {
 	}
 }
 
-// TestIntegration_Timeout_CompletedJobsIgnored verifies that completed jobs
+// TestCompletedJob__notTimedOut verifies that completed jobs
 // are not returned as timed out, even if their started_at is old.
-func TestIntegration_Timeout_CompletedJobsIgnored(t *testing.T) {
+func TestCompletedJob__notTimedOut(t *testing.T) {
 	database, err := db.New(":memory:")
 	if err != nil {
 		t.Fatalf("Failed to create database: %v", err)
@@ -840,9 +840,9 @@ func TestIntegration_Timeout_CompletedJobsIgnored(t *testing.T) {
 	}
 }
 
-// TestIntegration_Timeout_ConcurrentSchedulerAccess verifies that the scheduler
+// TestConcurrentSchedulerAccess__requeuesTimedOutJobs verifies that the scheduler
 // handles concurrent timeout checks safely (no data races with 10 timed-out jobs).
-func TestIntegration_Timeout_ConcurrentSchedulerAccess(t *testing.T) {
+func TestConcurrentSchedulerAccess__requeuesTimedOutJobs(t *testing.T) {
 	_, _, database, sched, cleanup := setupTestWithScheduler(t, 500*time.Millisecond)
 	defer cleanup()
 

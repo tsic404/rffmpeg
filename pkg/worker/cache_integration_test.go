@@ -158,12 +158,12 @@ func setupTestWorker(t *testing.T, cacheTTL time.Duration) (*Worker, *mockJobSer
 	return w, mockSrv
 }
 
-// TestCacheIntegration_MissThenHit verifies the full cache miss→hit flow
+// TestCache__secondRunHitsWithoutRedownload verifies the full cache miss→hit flow
 // through the worker's processJob cycle:
 //
 //	First run: cache miss → executor runs → output cached
 //	Second run: cache hit → returns from cache (no re-execute)
-func TestCacheIntegration_MissThenHit(t *testing.T) {
+func TestCache__secondRunHitsWithoutRedownload(t *testing.T) {
 	w, mockSrv := setupTestWorker(t, 24*time.Hour)
 
 	ctx := context.Background()
@@ -236,11 +236,11 @@ func TestCacheIntegration_MissThenHit(t *testing.T) {
 		finalStats.Hits, finalStats.Misses, finalStats.EntryCount)
 }
 
-// TestCacheIntegration_TTLEviction verifies TTL eviction through processJob:
+// TestCacheEntry__expiredAfterTTLAndReexecuted verifies TTL eviction through processJob:
 //
 //	First run: cache miss → executor runs → output cached
 //	After TTL: cache miss → re-executes → output re-cached
-func TestCacheIntegration_TTLEviction(t *testing.T) {
+func TestCacheEntry__expiredAfterTTLAndReexecuted(t *testing.T) {
 	w, mockSrv := setupTestWorker(t, 100*time.Millisecond)
 
 	ctx := context.Background()
@@ -304,9 +304,9 @@ func TestCacheIntegration_TTLEviction(t *testing.T) {
 		finalStats.Hits, finalStats.Misses, finalStats.EntryCount)
 }
 
-// TestCacheIntegration_MultipleDifferentJobs verifies different inputs/args
+// TestDifferentJobs__cacheUnderDistinctKeys verifies different inputs/args
 // produce different cache keys and don't cross-interfere.
-func TestCacheIntegration_MultipleDifferentJobs(t *testing.T) {
+func TestDifferentJobs__cacheUnderDistinctKeys(t *testing.T) {
 	w, mockSrv := setupTestWorker(t, 24*time.Hour)
 
 	jobA := protocol.JobInfo{
@@ -363,9 +363,9 @@ func TestCacheIntegration_MultipleDifferentJobs(t *testing.T) {
 		finalStats.Hits, finalStats.Misses, finalStats.EntryCount)
 }
 
-// TestCacheIntegration_OrderSensitivity verifies that different flag order
+// TestReorderedFlags__produceDistinctCacheKeys verifies that different flag order
 // produces different cache keys (no cache hit).
-func TestCacheIntegration_OrderSensitivity(t *testing.T) {
+func TestReorderedFlags__produceDistinctCacheKeys(t *testing.T) {
 	w, mockSrv := setupTestWorker(t, 24*time.Hour)
 
 	job1 := protocol.JobInfo{
@@ -390,12 +390,12 @@ func TestCacheIntegration_OrderSensitivity(t *testing.T) {
 	}
 }
 
-// TestCacheIntegration_AutoHWMissThenHit verifies the auto-hw cache key
+// TestAutoHWJob__cachesUnderRewrittenEncoderKey verifies the auto-hw cache key
 // consistency fix: with rewrite enabled and a hardware encoder
 // available, an --auto-hw job rewrites libx264 -> h264_nvenc and caches under
 // the REWRITTEN encoder key. A second identical submission must HIT instead
 // of missing again because Check used a different (encoder="") key.
-func TestCacheIntegration_AutoHWMissThenHit(t *testing.T) {
+func TestAutoHWJob__cachesUnderRewrittenEncoderKey(t *testing.T) {
 	w, mockSrv := setupTestWorker(t, 24*time.Hour)
 
 	// Enable rewrite with an NVENC-capable worker: libx264 upgrades to h264_nvenc.

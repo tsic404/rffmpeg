@@ -250,9 +250,9 @@ func TestCompleteChunkUpload_RenameFailureNoDanglingRecord(t *testing.T) {
 	}
 }
 
-// TestAuthMiddlewareIntegration_RegisterRequiresToken exercises the full
+// TestWorkerRegistration__requiresValidToken exercises the full
 // middleware + handler stack to confirm acceptance criterion 1 end-to-end.
-func TestAuthMiddlewareIntegration_RegisterRequiresToken(t *testing.T) {
+func TestWorkerRegistration__requiresValidToken(t *testing.T) {
 	database, err := db.New(":memory:")
 	if err != nil {
 		t.Fatalf("Failed to create database: %v", err)

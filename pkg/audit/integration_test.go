@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-// TestIntegration demonstrates the audit and notification system working together.
+// TestRecordAndNotify__storesAndEmitsOperation demonstrates the audit and notification system working together.
 // This test verifies the "rewrite is not silent" principle.
-func TestIntegration(t *testing.T) {
+func TestRecordAndNotify__storesAndEmitsOperation(t *testing.T) {
 	// Setup recorder and notifier
 	recorder := NewRingBufferRecorder(100)
 	var buf bytes.Buffer
@@ -83,8 +83,8 @@ func TestIntegration(t *testing.T) {
 	}
 }
 
-// TestIntegrationMultipleOperations tests recording multiple operations for one request.
-func TestIntegrationMultipleOperations(t *testing.T) {
+// TestMultipleOperationsForOneJob__allRecordedAndNotified tests recording multiple operations for one request.
+func TestMultipleOperationsForOneJob__allRecordedAndNotified(t *testing.T) {
 	recorder := NewRingBufferRecorder(100)
 	var buf bytes.Buffer
 	notifier := NewNotifierWithOutput(&buf)
@@ -147,8 +147,8 @@ func TestIntegrationMultipleOperations(t *testing.T) {
 	}
 }
 
-// TestIntegrationFallback tests fallback scenario with warning.
-func TestIntegrationFallback(t *testing.T) {
+// TestFallbackOperation__recordsWarnAndSummary tests fallback scenario with warning.
+func TestFallbackOperation__recordsWarnAndSummary(t *testing.T) {
 	recorder := NewRingBufferRecorder(100)
 	var buf bytes.Buffer
 	notifier := NewNotifierWithOutput(&buf)
@@ -185,8 +185,8 @@ func TestIntegrationFallback(t *testing.T) {
 	}
 }
 
-// TestIntegrationRewriteChain tests the detailed rewrite chain notification.
-func TestIntegrationRewriteChain(t *testing.T) {
+// TestRewriteChainNotification__printsExactChainLine tests the detailed rewrite chain notification.
+func TestRewriteChainNotification__printsExactChainLine(t *testing.T) {
 	var buf bytes.Buffer
 	notifier := NewNotifierWithOutput(&buf)
 
@@ -208,8 +208,8 @@ func TestIntegrationRewriteChain(t *testing.T) {
 	}
 }
 
-// TestIntegrationSilentMode tests that silent mode suppresses output.
-func TestIntegrationSilentMode(t *testing.T) {
+// TestSilentNotifier__suppressesOutputButKeepsRecord tests that silent mode suppresses output.
+func TestSilentNotifier__suppressesOutputButKeepsRecord(t *testing.T) {
 	recorder := NewRingBufferRecorder(100)
 	var buf bytes.Buffer
 	notifier := NewNotifierWithOutput(&buf)
@@ -244,8 +244,8 @@ func TestIntegrationSilentMode(t *testing.T) {
 	}
 }
 
-// TestIntegrationConcurrent tests concurrent recording and notification.
-func TestIntegrationConcurrent(t *testing.T) {
+// TestConcurrentAuditOperations__allRecorded tests concurrent recording and notification.
+func TestConcurrentAuditOperations__allRecorded(t *testing.T) {
 	recorder := NewRingBufferRecorder(1000)
 	notifier := NewSilentNotifier() // Use silent notifier to avoid race on buffer
 
@@ -280,8 +280,8 @@ func TestIntegrationConcurrent(t *testing.T) {
 	}
 }
 
-// TestIntegrationRingBufferOverflow tests behavior when buffer overflows.
-func TestIntegrationRingBufferOverflow(t *testing.T) {
+// TestRingBufferOverflow__keepsNewestRecords tests behavior when buffer overflows.
+func TestRingBufferOverflow__keepsNewestRecords(t *testing.T) {
 	// Small buffer to test overflow
 	recorder := NewRingBufferRecorder(5)
 
@@ -317,8 +317,8 @@ func TestIntegrationRingBufferOverflow(t *testing.T) {
 	}
 }
 
-// TestIntegrationTimeRangeQuery tests querying by time range.
-func TestIntegrationTimeRangeQuery(t *testing.T) {
+// TestTimeRangeQuery__returnsOnlyRecordsInRange tests querying by time range.
+func TestTimeRangeQuery__returnsOnlyRecordsInRange(t *testing.T) {
 	recorder := NewRingBufferRecorder(100)
 
 	// Record operations at specific times

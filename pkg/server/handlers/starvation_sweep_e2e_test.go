@@ -226,7 +226,7 @@ func starvationWaitForStatus(t *testing.T, router *chi.Mux, jobID string, want p
 	return protocol.JobInfo{}
 }
 
-// TestStarvationSweep_SubmitThenKillWorker_EndToEnd reproduces the QA gap: a
+// TestStarvationSweep__killedWorkerJobFailsAsWorkerCrash reproduces the QA gap: a
 // job submitted while a worker is live, then the worker is killed before the
 // job finishes. The end-to-end chain is submit -> scheduler assigns (queued) ->
 // monitor detects the dead worker and migrates the job back to pending with a
@@ -236,7 +236,7 @@ func starvationWaitForStatus(t *testing.T, router *chi.Mux, jobID string, want p
 // job reached pending via a worker crash, so the crash semantics survive the
 // sweep (the `server reported no worker available` NO_WORKER_AVAILABLE message
 // is reserved for genuinely starved jobs that never ran on a crashed worker).
-func TestStarvationSweep_SubmitThenKillWorker_EndToEnd(t *testing.T) {
+func TestStarvationSweep__killedWorkerJobFailsAsWorkerCrash(t *testing.T) {
 	_, router, database, _, _, cleanup := setupStarvationSweepE2E(t)
 	defer cleanup()
 

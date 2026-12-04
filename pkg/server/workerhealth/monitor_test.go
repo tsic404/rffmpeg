@@ -1189,9 +1189,9 @@ func TestMultiWorkerRetryCountTracking(t *testing.T) {
 	}
 }
 
-// TestWorkerFailoverE2E verifies the complete worker failover flow:
+// TestWorkerHeartbeatTimeout__migratesJobToLiveWorker verifies the complete worker failover flow:
 // kill worker-A -> heartbeat timeout detection -> job re-enqueue -> worker-B takeover
-func TestWorkerFailoverE2E(t *testing.T) {
+func TestWorkerHeartbeatTimeout__migratesJobToLiveWorker(t *testing.T) {
 	database := setupTestDB(t)
 	defer database.Close()
 

@@ -9,7 +9,7 @@ import (
 	"github.com/tsic404/rffmpeg/pkg/server/db"
 )
 
-// TestSlowWorkerEvictionE2E_ThroughputDriven is the integration distillation
+// TestThroughputDrivenSlowWorker__evictedAndNotScheduled is the integration distillation
 // of the manual E2E verification: slow-worker eviction works on throughput
 // (completed jobs per heartbeat interval) alone — no GPU metrics required. Two
 // software-encoding workers (libx264, no GPU) diverge in throughput (the slow
@@ -17,7 +17,7 @@ import (
 // the monitor evicts the slow worker on EWMA throughput below cluster median,
 // records the audit event, sets the DB flag, and reschedules its in-flight
 // jobs. GPU-metric validation stays a leftover for an nvidia-smi environment.
-func TestSlowWorkerEvictionE2E_ThroughputDriven(t *testing.T) {
+func TestThroughputDrivenSlowWorker__evictedAndNotScheduled(t *testing.T) {
 	database := setupTestDB(t)
 	defer database.Close()
 
@@ -129,13 +129,13 @@ func TestSlowWorkerEvictionE2E_ThroughputDriven(t *testing.T) {
 	}
 }
 
-// TestSlowWorkerEvictionE2E_RecoveryAfterSpeedup verifies the companion path:
+// TestRecoveredThroughput__clearsEvictionAndReschedules verifies the companion path:
 // once the previously-slow worker's throughput recovers within
 // RecoveryThreshold of the cluster median, the monitor clears its eviction
 // flag and records a recovery audit event — restoring it to the schedulable
 // pool. This is the throughput-only recovery the E2E environment would observe
 // if the slow worker's ffmpeg wrapper were removed.
-func TestSlowWorkerEvictionE2E_RecoveryAfterSpeedup(t *testing.T) {
+func TestRecoveredThroughput__clearsEvictionAndReschedules(t *testing.T) {
 	database := setupTestDB(t)
 	defer database.Close()
 
@@ -231,13 +231,13 @@ func TestSlowWorkerEvictionE2E_RecoveryAfterSpeedup(t *testing.T) {
 	}
 }
 
-// TestSlowWorkerEvictionE2E_IdleClusterKeepsHealthyWorker covers the
+// TestIdleWorker__notSeededIntoMedianOrEvicted covers the
 // load-drain misjudgment: the healthy worker's EWMA decays toward zero (never
 // reaching it) while the recovered worker's samples set a high median, and a
 // check cycle in that state used to evict the idle worker. An idle worker has
 // no current throughput to judge, so it must leave the median sample pool and
 // never be marked.
-func TestSlowWorkerEvictionE2E_IdleClusterKeepsHealthyWorker(t *testing.T) {
+func TestIdleWorker__notSeededIntoMedianOrEvicted(t *testing.T) {
 	database := setupTestDB(t)
 	defer database.Close()
 
@@ -338,11 +338,11 @@ func TestSlowWorkerEvictionE2E_IdleClusterKeepsHealthyWorker(t *testing.T) {
 	}
 }
 
-// TestSlowWorkerEvictionE2E_PoolCollapseKeepsEviction pins the exclusivity of
+// TestCollapsedSamplePool__keepsExistingEviction pins the exclusivity of
 // the recovery path: an evicted worker stays evicted when the median sample
 // pool drops below two samples. Clearing the mark there would return the
 // worker to scheduling on a sampling gap instead of a throughput recovery.
-func TestSlowWorkerEvictionE2E_PoolCollapseKeepsEviction(t *testing.T) {
+func TestCollapsedSamplePool__keepsExistingEviction(t *testing.T) {
 	database := setupTestDB(t)
 	defer database.Close()
 
