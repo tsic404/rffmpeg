@@ -148,6 +148,28 @@ worker_pid() {
 		"$TMP_ROOT/workers.pids" 2>/dev/null || true
 }
 
+# ffmpeg_pids_in prints the PIDs of the job's ffmpeg processes: every process
+# whose argv[0] names ffmpeg and whose working directory is the given job
+# workspace. The Worker starts each ffmpeg attempt inside the workspace
+# (C-126), so the cwd identifies the job without walking the Worker's parent
+# chain: `pgrep -P` does not expose that chain on every host, and an empty
+# match would silently turn an injection into a no-op.
+ffmpeg_pids_in() {
+	local job_dir="$1" p argv0
+	job_dir="$(readlink -f "$job_dir" 2>/dev/null || true)"
+	[[ -n "$job_dir" ]] || return 0
+	for p in /proc/[0-9]*; do
+		argv0=""
+		IFS= read -r -d '' argv0 2>/dev/null <"$p/cmdline" || true
+		case "${argv0##*/}" in
+		ffmpeg*) ;;
+		*) continue ;;
+		esac
+		[[ "$(readlink -f "$p/cwd" 2>/dev/null || true)" == "$job_dir" ]] || continue
+		printf '%s\n' "${p#/proc/}"
+	done
+}
+
 # is_worker_alive reports whether the named worker's process still runs. An
 # unrecorded PID is treated as alive: only positive evidence may fail a wait.
 is_worker_alive() {
