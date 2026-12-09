@@ -58,8 +58,9 @@ RFFMPEG_JOB_TIMEOUT=3s "$RFFMPEG_BIN/rffmpeg" \
 	>/dev/null 2>"$TMP_ROOT/e4.log" || true
 fail_job "$(job_id_of "$TMP_ROOT/e4.log")" TIMEOUT true
 
-# --- WORKER_CRASH, Worker-side branch: kill the ffmpeg child until the
-# retry budget is exhausted; the Worker itself stays alive.
+# --- WORKER_CRASH, Worker-side branch: kill the job's ffmpeg attempts in its
+# workspace ($WORK_DIR/<job-id>) until the retry budget is exhausted; the
+# Worker itself stays alive.
 WPID="$(worker_pid "acceptance-worker-$PORT")"
 ( timeout 180 "$RFFMPEG_BIN/rffmpeg" \
 	-i "$LONG" -c:v libx264 -preset veryslow "$TMP_ROOT/e5.mp4" >/dev/null 2>"$TMP_ROOT/e5.log" ) &
@@ -73,13 +74,16 @@ for _ in $(seq 1 120); do
 done
 [[ -n "$E5_JOB" ]] || fail "worker-crash job not submitted"
 wait_job_status "$E5_JOB" 60 "running" >/dev/null || fail "worker-crash job never ran"
+KILLS=0
 for _ in $(seq 1 60); do
-	CHILD="$(pgrep -P "$WPID" -f ffmpeg | head -1 || true)"
-	[[ -n "$CHILD" ]] && kill -9 "$CHILD" 2>/dev/null || true
+	for CHILD in $(ffmpeg_pids_in "$WORK_DIR/$E5_JOB"); do
+		kill -9 "$CHILD" 2>/dev/null && KILLS=$((KILLS + 1))
+	done
 	kill -0 "$CLI_PID" 2>/dev/null || break
 	sleep 1.2
 done
 wait "$CLI_PID" 2>/dev/null || true
+((KILLS > 0)) || fail "worker-crash injection killed no ffmpeg in $WORK_DIR/$E5_JOB"
 fail_job "$(job_id_of "$TMP_ROOT/e5.log")" WORKER_CRASH true
 
 # --- WORKER_CRASH (Server-side sweep) and NO_WORKER_AVAILABLE
@@ -130,4 +134,4 @@ fail_job "$A_JOB" WORKER_CRASH true
 fail_job "$B_JOB" NO_WORKER_AVAILABLE false
 
 echo "NOTE: DISK_FULL and INFRA are not E2E-reachable; covered by implementation-side unit tests"
-echo "PASS: 7 reachable failure classes correct, both WORKER_CRASH branches covered"
+echo "PASS: 7 reachable failure classes correct, both WORKER_CRASH branches covered (worker-side injections: $KILLS)"
