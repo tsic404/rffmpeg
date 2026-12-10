@@ -31,8 +31,11 @@ ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$OK_OUT" >
 	fail "output is not a readable media file"
 
 # 拒绝面：每个用例断言同一组外部可观察结果。
-# reject <label> <expected text> <args...>
-reject() {
+# rr_reject <label> <expected text> <args...>
+# 名字避开同名命令：`reject` 是本 agent 运行时 login shell 注入的函数（`type -a reject`
+# → shell function，非 bash 内建/保留字；`bash --noprofile --norc` 下无 `reject`），
+# 定义被同名命令遮蔽、调用触发该命令而 rc=2，故改用非保留字 `rr_reject`。
+rr_reject() {
 	local label="$1" want="$2" log before after rc
 	shift 2
 	log="$TMP_ROOT/cli-reject-$label.log"
@@ -54,14 +57,14 @@ reject() {
 }
 
 NO_I_OUT="$TMP_ROOT/no-i-out.mp4"
-reject no-i "no input file specified" "$MEDIA" "$NO_I_OUT"
+rr_reject no-i "no input file specified" "$MEDIA" "$NO_I_OUT"
 expect_in_file "$TMP_ROOT/cli-reject-no-i.log" "-i"
 [[ ! -e "$NO_I_OUT" ]] || fail "no-input rejection left an output file"
 
 # 缺输入与多输出并存时按缺输入报：位置参数全是输出候选，第一个就不成立。
 PRE_A="$TMP_ROOT/pre-a.mp4"
 PRE_B="$TMP_ROOT/pre-b.mp4"
-reject precedence "no input file specified" "$MEDIA" "$PRE_A" "$PRE_B"
+rr_reject precedence "no input file specified" "$MEDIA" "$PRE_A" "$PRE_B"
 expect_in_file "$TMP_ROOT/cli-reject-precedence.log" "-i"
 ! grep -q 'multiple output files' "$TMP_ROOT/cli-reject-precedence.log" ||
 	fail "missing input plus extra outputs reported the extra output instead of the missing -i"
@@ -69,7 +72,7 @@ expect_in_file "$TMP_ROOT/cli-reject-precedence.log" "-i"
 
 MULTI_A="$TMP_ROOT/multi-a.mp4"
 MULTI_B="$TMP_ROOT/multi-b.mp4"
-reject multi-output "multiple output files are not supported" -i "$MEDIA" "$MULTI_A" "$MULTI_B"
+rr_reject multi-output "multiple output files are not supported" -i "$MEDIA" "$MULTI_A" "$MULTI_B"
 [[ ! -e "$MULTI_A" && ! -e "$MULTI_B" ]] || fail "multi-output rejection left an output file"
 
 echo "PASS: -i single output rc=0 with output; no -i and extra outputs rejected with one line, no job, no file"
