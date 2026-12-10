@@ -363,11 +363,11 @@ func TestPollAndProcess_EvictedConflictResetsOnSuccess(t *testing.T) {
 	}
 }
 
-// TestSendHeartbeat_EvictedSkipsReregistration verifies that a heartbeat
+// TestSendHeartbeatEvicted__SkipsReregistration verifies that a heartbeat
 // rejected with worker_evicted does not trigger re-registration: C-79 forbids
 // a marked worker from re-registering, so the heartbeat path must skip it
 // (matching the pull path's backoff).
-func TestSendHeartbeat_EvictedSkipsReregistration(t *testing.T) {
+func TestSendHeartbeatEvicted__SkipsReregistration(t *testing.T) {
 	var mu sync.Mutex
 	registrations := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -390,6 +390,7 @@ func TestSendHeartbeat_EvictedSkipsReregistration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
+	installFakeNVIDIASMI(t)
 
 	w.sendHeartbeat()
 
