@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -3019,5 +3020,104 @@ func TestRunResume_RelativeRecordedNameReportsAbsoluteTarget(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "Downloading output to "+want) || !strings.Contains(stderr, "Output saved: "+want) {
 		t.Errorf("stderr does not name the absolute target %s: %s", want, stderr)
+	}
+}
+
+// TestRunExtraPositional__refusesBeforeContactingServer pins the extra-output
+// branch of AC-51 at the CLI boundary: parsing refuses before the health probe
+// or any submission, stderr is one line, the server receives no request, and
+// neither candidate output is written.
+func TestRunExtraPositional__refusesBeforeContactingServer(t *testing.T) {
+	isolateRunEnvironment(t)
+	var requests int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	t.Setenv(config.EnvQuiet, "1")
+	t.Setenv(config.EnvServerURL, srv.URL)
+
+	orig := os.Args
+	defer func() { os.Args = orig }()
+	os.Args = []string{"rffmpeg", "-i", "in.mp4", "out1.mp4", "--server", srv.URL}
+
+	code := ExitSuccess
+	stderr := captureStderr(func() { code = run() })
+	if code != ExitError {
+		t.Errorf("run() extra positional = %d, want %d", code, ExitError)
+	}
+	if got := strings.Count(stderr, "\n"); got != 1 {
+		t.Errorf("stderr = %q, want exactly one line", stderr)
+	}
+	if !strings.Contains(stderr, "multiple output") {
+		t.Errorf("stderr = %q, want the multiple-output rejection", stderr)
+	}
+	if got := atomic.LoadInt32(&requests); got != 0 {
+		t.Errorf("server received %d request(s), want 0", got)
+	}
+	assertNoFilesWritten(t)
+}
+
+// TestRunMissingInput__refusesBeforeContactingServer pins the no-input branch
+// of AC-51 for both a bare positional and a codec option without -i: the run
+// is refused with the -i repair hint before any request, and no job or file is
+// created.
+func TestRunMissingInput__refusesBeforeContactingServer(t *testing.T) {
+	isolateRunEnvironment(t)
+	var requests int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	t.Setenv(config.EnvQuiet, "1")
+	t.Setenv(config.EnvServerURL, srv.URL)
+
+	orig := os.Args
+	defer func() { os.Args = orig }()
+	for _, args := range [][]string{
+		{"rffmpeg", "in.mp4", "out.mp4"},
+		{"rffmpeg", "-c:v", "libx264", "in.mp4"},
+	} {
+		t.Run(strings.Join(args[1:], "_"), func(t *testing.T) {
+			os.Args = args
+			before := atomic.LoadInt32(&requests)
+			code := ExitSuccess
+			stderr := captureStderr(func() { code = run() })
+			if code != ExitError {
+				t.Errorf("run(%v) = %d, want %d", args[1:], code, ExitError)
+			}
+			if got := strings.Count(stderr, "\n"); got != 1 {
+				t.Errorf("stderr = %q, want exactly one line", stderr)
+			}
+			if !strings.Contains(stderr, "-i") {
+				t.Errorf("stderr = %q, want the -i repair hint", stderr)
+			}
+			if got := atomic.LoadInt32(&requests); got != before {
+				t.Errorf("run(%v) contacted the server: %d -> %d requests", args[1:], before, got)
+			}
+			assertNoFilesWritten(t)
+		})
+	}
+}
+
+// assertNoFilesWritten fails when the scratch working directory gained any
+// file beyond the names the invocation named: a rejected submission must not
+// create an output.
+func assertNoFilesWritten(t *testing.T, allowed ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read working directory: %v", err)
+	}
+	permitted := make(map[string]bool, len(allowed))
+	for _, name := range allowed {
+		permitted[name] = true
+	}
+	for _, entry := range entries {
+		if !permitted[entry.Name()] {
+			t.Errorf("rejected run wrote %q into the working directory", entry.Name())
+		}
 	}
 }

@@ -1,35 +1,36 @@
 # 测试与验收用例清单
 
-本文件是 `rffmpeg` 现有 TC 的盘点与命名口径，判据以已合入设计
-`tsic/rffmpeg-design@613a4df8d61af5650aa83b6333be45fe652892d0`
-的 `docs/03-acceptance.md` 为准。AC / TC 编号在该设计中冻结；本仓
-不重排、不改写，只在 `tests/acceptance/<TC-id>.sh` 保留旧编号作为兼容入口。
+本文件是 `rffmpeg` 现有 TC 的盘点与命名口径，判据以已合入且冻结的设计
+`tsic/rffmpeg-design@8fdb5e016d3b3e457d65227f4a4572ac093ff258` 的
+`docs/verification/contract-verification.md` 与 `module-verification.md` 为准。
+AC / TC 编号在该设计中冻结；本仓不重排、不改写，只在
+`tests/acceptance/<TC-id>.sh` 保留旧编号作为兼容入口。
 
 ## 1. 两类用例
 
 | 类别 | 入口 | 隔离性 | 执行者 |
 |---|---|---|---|
 | 开发单测（可隔离逻辑） | `go test ./...`，`*_test.go` 的 `TestXxx` | 进程内；`httptest` loopback、内存 SQLite、临时目录 | 仓库 CI（`.github/workflows/pr-check.yml`） |
-| 开发单测（依赖真实外部进程） | 同上 | 进程内测试，但会执行 `ffmpeg` / `ffprobe` / `sh` / `go` 等真实可执行文件；缺工具时按各自断言跳过 | 仓库 CI（固定 ffmpeg 8.1.2-4）与开发自测 |
+| Go 集成旁证（依赖真实外部进程） | 同上 | 进程内测试，但会执行 `ffmpeg` / `ffprobe` / `sh` / `go` 等真实可执行文件；只作旁证，不替代运行验收 | 仓库 CI（固定 ffmpeg 8.1.2-4）与开发自测 |
 | 运行验收（真实媒体、进程与环境） | `tests/acceptance/<TC-id>.sh` | 独立 Server + Worker 进程、真实媒体文件、真实端口；由 `_env.sh` 拉起并清理 | QA 独立运行；**不由 `go test` / CI 执行** |
 
-运行验收脚本是设计 TC 的可执行形态，不是单测。其退出码、单条样本或冒烟结果
-不能替代设计判据；`docs/03-acceptance.md` 的判据仍逐条生效。
+运行验收脚本是保留判据的运行形态，不是单测。其退出码、单条样本或冒烟结果
+不能替代设计判据；`docs/verification/` 的判据仍逐条生效。
 
 ## 2. Go 测试（`go test ./...`）
 
-30 个包、237 个 `*_test.go`，共 1682 个 `TestXxx`。下表按包给出文件数、
+30 个包、247 个 `*_test.go`，共 1700 个 `TestXxx`。下表按包给出文件数、
 用例数和外部依赖；除注明外均为进程内逻辑测试。
 
 | 包 | 测试文件 | Test 数 | 外部依赖 |
 |---|---:|---:|---|
-| `cmd/cli` | 4 | 108 | ffmpeg/ffprobe |
+| `cmd/cli` | 6 | 112 | ffmpeg/ffprobe |
 | `cmd/server` | 5 | 6 | 无 |
 | `cmd/worker` | 1 | 15 | 无 |
-| `pkg/addrpolicy` | 1 | 3 | 无 |
+| `pkg/addrpolicy` | 1 | 6 | 无 |
 | `pkg/audit` | 3 | 34 | 无 |
-| `pkg/cli/args` | 4 | 29 | 无 |
-| `pkg/cli/client` | 20 | 98 | 无 |
+| `pkg/cli/args` | 4 | 30 | 无 |
+| `pkg/cli/client` | 21 | 99 | 无 |
 | `pkg/cli/config` | 1 | 8 | 无 |
 | `pkg/config` | 2 | 36 | 无 |
 | `pkg/encoder` | 10 | 181 | 无 |
@@ -39,9 +40,9 @@
 | `pkg/pathutil` | 2 | 8 | 无 |
 | `pkg/protocol` | 1 | 10 | 无 |
 | `pkg/server/accesslog` | 1 | 5 | 无 |
-| `pkg/server/auth` | 2 | 19 | 无 |
-| `pkg/server/db` | 19 | 131 | 无 |
-| `pkg/server/handlers` | 25 | 166 | 无 |
+| `pkg/server/auth` | 3 | 20 | 无 |
+| `pkg/server/db` | 20 | 132 | 无 |
+| `pkg/server/handlers` | 30 | 173 | 无 |
 | `pkg/server/ratelimit` | 2 | 8 | 无 |
 | `pkg/server/scheduler` | 11 | 50 | 无 |
 | `pkg/server/storage` | 3 | 28 | 无 |
@@ -82,94 +83,110 @@ Ubuntu 24.04 + Jellyfin ffmpeg 8.1.2-4；缺工具时测试按自身 `Skip`
 `hw_codec_check_test.go`、`failure_matrix_e2e_test.go`、`streaming_mp4_e2e_test.go`），
 不需要真实媒体工具。
 
-## 3. 运行验收（`tests/acceptance/<TC-id>.sh`）
+## 3. 验收用例：旧项 → AC/C → 单测映射
+
+74 条设计 TC 的旧运行验收脚本仍保留在 `tests/acceptance/<TC-id>.sh`（本单不删，
+目录清理见 TSI-5130）。映射按判据拆分：能在进程内判定的落到 `go test`；需要真实
+媒体、GPU 拓扑、真实协议族或真实壁钟的判据仍保留运行验收，并在表内单列其可隔离
+分支与真实进程的 Go 旁证。因此本表不是迁移完成或清理许可——TSI-5130 必须保留
+「保留运行验收」列非空的入口。
 
 74 条设计 TC 各有一个脚本，编号与 `docs/03-acceptance.md` 一致。每个脚本
 source `_env.sh`：构建三个二进制、在任务私有端口启动 Server + Worker、
 等待就绪，结束时只清理自己记录的 PID。公共依赖为真实 `ffmpeg`/`ffprobe`、
-可写临时目录和空闲端口。
+可写临时目录和空闲端口。另有 `_push_env.sh` / `push_fixtures.py`（协议接收端夹具，
+供 TC-security-16/17/18 使用）与 `_eta_drift_ffmpeg.sh`（ETA 漂移夹具）。
+TC-encoder-10 ~ 15 需要多 `/dev/dri` 节点或可编码的 VAAPI 拓扑；拓扑不满足时
+脚本以 `NOTE: ... topology skipped` 退出，这种退出**不是通过**。
 
-另有 `_push_env.sh` / `push_fixtures.py`（协议接收端夹具，供
-TC-security-16/17/18 使用）与 `_eta_drift_ffmpeg.sh`（ETA 漂移夹具）。
-TC-encoder-10 ~ 15 需要多 `/dev/dri` 节点或可编码的 VAAPI 拓扑；拓扑
-不满足时脚本以 `NOTE: ... topology skipped` 退出，这种退出**不是通过**。
+- **形态**：`等价单测` / `新增单测` = 该行全部冻结判据由进程内具名单测承载；
+  `保留运行验收` = 至少一条判据需真实媒体/GPU 拓扑/真实协议/真实壁钟才能判定，
+  其可隔离分支仍列单测，保留入口与真实进程旁证写在最后一列。
+- **Go 集成旁证** = 会执行真实 `ffmpeg`/`ffprobe`/外部进程的 Go 测试（§2.1）。
+  它只证明真实工具面上的旁支行为，不能替代该行的保留运行验收。
+- 单测名遵循 §4 的 `<场景>__<可观察的预期结果>`；表内定位为
+  `文件::TestName`，路径相对实现仓根。
+- 旧项到 AC/C 的对应沿用同一冻结锚点 `8fdb5e01` 的
+  `docs/verification/contract-verification.md` 与 `module-verification.md`；不改编号。
+- TSI-5066 边界：TC-error-11/12 的 AC-51 分支由 `pkg/cli/args` 与 `cmd/cli` 的
+  具名单测承载；`TC-error-11.sh` 的 helper 修复合并与否都不阻塞本单。
 
-| TC | AC | 场景 | 判据（首句） |
-|---|---|---|---|
-| TC-datachan-01 | AC-32 | HTTP 远程输入 | CLI 无上传进度，输出正确；输入由 Worker 侧拉取 |
-| TC-datachan-02 | AC-33 | 不可达 URL | 终态分类为 `INPUT_UNREACHABLE` |
-| TC-datachan-03 | AC-34 | 可流式容器输出到 stdout | rc=0、输出为有效 MP4 且非零字节、数据实时流回、中断后 15s 内 Worker 无该作业的 ffmpeg 子进程 |
-| TC-datachan-04 | AC-35 | 流式输出拒绝路径两侧 | 裸管道与不可写管道 muxer 提交前被拒（文案子串匹配）；可流式容器不得误拒 |
-| TC-datachan-05 | AC-36 | 缓存命中与参数隔离 | 二次同参数出现命中行；不同参数无命中行 |
-| TC-datachan-06 | AC-37 | TTL / LRU 驱逐 | 过期 / 超限条目被清除，缓存体积受上限约束；驱逐后在预算内保留的最新条目仍可命中 |
-| TC-datachan-07 | AC-46 | > 100 MiB 输入端到端转码 | rc=0、输出可 ffprobe 且时长与输入一致、无上传失败类错误 |
-| TC-encoder-01 | AC-21 | 未指定编码器 → 自动硬件加速 | webm 用例：出现自动选择行与能力行，目标不属 h264 族；编码器名不硬编码。 |
-| TC-encoder-02 | AC-22 | 不可用编码器 → 同族降级；跨格式拒绝 | 含 `unavailable, fallback to` 行；跨格式请求被拒绝 |
-| TC-encoder-03 | AC-23 | 自动升级开关开 / 关对比 | 开启时输出升级行；关闭时输出直通行且编码器不变 |
-| TC-encoder-04 | AC-24 | crf / preset 语义映射与参数去向行 | `params:` 行存在，`-crf` 与 `-preset` 各有 `→` 映射记录，不支持者被标注，不做画质计算；未指定编码器时去向行不含容器推出的目标族 |
-| TC-encoder-05 | AC-25 | Worker 能力上报与调度匹配 | 查询注册和心跳后的 Worker 对象，仅通过者列为可用硬件编码器；其作业的能力行带 `[HW]`，API 不带该标记。 |
-| TC-encoder-06 | AC-21 | 未指定编码器 + 不产生视频输出 | 三种均作业成功，输出可 `ffprobe` 且不含视频流。 |
-| TC-encoder-07 | AC-23 | 显式编码器写法识别 | 使用可用的软件编码器时，每种写法均无自动选择行、无硬件注入，输出编码器为请求值（直通行按 C-74）；`copy` 见下条。 |
-| TC-encoder-08 | AC-21 | 目标族不可判定时不改写 | 作业按 ffmpeg 默认结果完成，rc=0 且输出可 `ffprobe`。 |
-| TC-encoder-09 | AC-23 | `=` 写法与多选项 | `-c:v=…` 与 `-vcodec=…`：无自动选择行、改写链行 `Rewritten` 不含视频编码器；命令原样执行，ffmpeg 因该选项报错，rc≠0。 |
-| TC-encoder-10 | AC-65 | 两个可访问节点仅一个能编码 | 首轮只在通过探测的节点用目标硬件编码器完成，且产物可解码。 |
-| TC-encoder-11 | AC-65 | VAAPI 路径选择 | 两个可访问节点均能编码：未指定设备时，首轮注入路径按字节升序靠前的节点。 |
-| TC-encoder-12 | AC-66 | 节点可访问但目标 VAAPI 编码器在所有节点均未通过 | 提交目标编码器作业，分别在首轮使用同族硬件、同族软件成功；日志为首轮前回退，不能出现失败的 VAAPI 尝试。 |
-| TC-encoder-13 | AC-67 | 启动编码探测用完预算仍继续上报能力 | 让单次探测达到其等待上限，核对超时记录；另让一个组合按时返回错误，核对失败记录。 |
-| TC-encoder-14 | AC-68 | 显式编码器仍可用时保留用户选择 | 若重试，只允许调整自动补入的参数；不得改用该候选或改写用户参数。 |
-| TC-encoder-15 | AC-68 | 同族重试仅用于允许的场景 | 若换编码器重试，核对新编码器同族且通知在首轮失败之后。 |
-| TC-error-01 | AC-11 | 输入文件不存在 | 提示含文件名，无 panic / 堆栈，不卡死 |
-| TC-error-02 | AC-12 | 参数不完整 | ffmpeg 风格错误提示，无 panic，不卡死 |
-| TC-error-03 | AC-13 | 请求不存在的编码器 | 提交 200 + 作业标识并落库 `ENCODER_UNAVAILABLE`；CLI 终态 failed、rc≠0、stderr 逐字匹配 |
-| TC-error-04 | AC-14 | 空命令调用 | 显示帮助，无 panic |
-| TC-error-05 | AC-15 | Server 宕机 | 3s 内返回连接错误，不挂死 |
-| TC-error-06 | AC-16 | 提交时即无存活 worker | 秒级 rc≠0，stderr 逐字匹配，作业列表无新增行 |
-| TC-error-07 | AC-17 | 提交时有 worker、随后崩溃 | 迁回 pending 后 `(120s, 150s]` 内 rc≠0，分类 `WORKER_CRASH`，壁钟 ≤ 300s |
-| TC-error-08 | AC-18 | Worker 执行中崩溃 | CLI 报失败；输出文件不存在或可被 ffprobe 正常读取，无半成品 |
-| TC-error-09 | AC-19 | 10 路并发提交 | 全部完成或全部报错，无部分丢失 |
-| TC-error-10 | AC-20 | Server / Worker 重启恢复 | rc=0 且输出可 ffprobe；stderr 有进度输出且无缓存命中行（完整重编） |
-| TC-error-11 | AC-51 | 位置参数作输出 | 成功 rc=0 且有输出；被拒 rc≠0、无作业与输出、stderr 一行 |
-| TC-error-12 | AC-51 | 缺 `-i` 的解析期拒绝 | rc≠0；stderr 一行且含 `-i` 修复指引；无终态行；作业列表无新增行 |
-| TC-observability-01 | AC-38 | probe 注入 _rffmpeg 且不污染原始字段 | 响应含注入键与建议；原始 streams 字段不变；同步返回 |
-| TC-observability-02 | AC-39 | probe 拒绝路径 | rc=1、stderr 单行且与提交拒绝同形；该分支作业列表无新增行 |
-| TC-observability-03 | AC-40 | 进度单调与 ETA 段 | 单调不回退，首帧不判；末条 100%（缺口不判）；缺口照常；每行恒在。 |
-| TC-observability-04 | AC-41 | Worker 心跳面板字段契约 | 恒在字段全部出现（真 0 也在）；仅活跃作业可省略；最后心跳在顶层 |
-| TC-observability-05 | AC-42 | 9 种失败分类与 retryable | 可触发分类逐项正确、`retryable` 与契约全表一致；`WORKER_CRASH` 两条分支均覆盖；E2E 不可达项注明 |
-| TC-observability-06 | AC-50 | probe 输入拒绝的两条分支 | 含 `..`、相对路径、根外绝对路径、非 `http(s)` scheme：HTTP 400 `invalid_request`、作业列表无新增行；缺失直传路径：HTTP 500、`probe_failed`、新增一条失败行，该分支在已声明空间的部署上判 |
-| TC-security-01 | AC-26 | 未提供 token | rc≠0、HTTP 401、不回退本地执行 |
-| TC-security-02 | AC-27 | 错误 token | HTTP 401 且提示明确 |
-| TC-security-03 | AC-28 | 正确 token | 正常转码，输出可播放；该次运行的 banner / stderr / 作业参数与作业对象不含令牌取值；指定日志文件后一次提交前失败的调用，该文件同样不含令牌取值 |
-| TC-security-04 | AC-29 | 超限默认行为 | 至少一个提交 rc=1 且 stderr 为单行限流行；超限作业不排队不创建 |
-| TC-security-05 | AC-30 | 超限 + 重试开关 | 13 个并发提交最终全部 rc=0，重投静默进行 |
-| TC-security-06 | AC-31 | 作业执行预算生效与清理 | rc≠0、壁钟 ≤ 预算 + 10s、无部分输出、Worker 无残留 ffmpeg 进程 |
-| TC-security-07 | AC-49 | 健康探针应答字段面 | 无凭据时两路径键集合均等于 `status`；有效凭据时键集合等于 `status` / `version` / `auth_enabled`；无效凭据时 401 且不含健康字段；空值字段按无凭据处理且与字段缺失同形；两路径逐项同形 |
-| TC-security-08 | AC-53 | 当前目录配置按来源信任采用 | 组/其他可写被跳过：常规与静默两次运行 stderr 各含路径与 `writable by group or others`，静默那次无 banner；可信配置被采用并优先于主目录层；符号链接按目标判定；目录或 FIFO 以 `not a regular file` 跳过 |
-| TC-security-09 | AC-55 | 输入标识的形态分类 | 启用并声明根的部署上三形态各完成一次转码；未启用与启用但未声明根的部署上绝对路径 400 且无新增行；根外绝对路径、非法与歧义标识 400 且无新增行、文件系统无变更；两侧归类一致按 AC-55 由实现侧断言 |
-| TC-security-10 | AC-56 | 输出名与直通目标的形态 | 非法文件输出名与直通路径字段 → 400 且无作业、零写入；合法输出名产物在工作区可 `ffprobe`；直通目标为空串、相对路径、含上溯段或根外 → 400 且零写入；未声明根时直通请求 → 400 且零写入；合法直通产物落在目标；执行期工作区外除目标外无变更 |
-| TC-security-11 | AC-57 | 作业工作区的写入边界 | 穿越构件提交 400 且无新增行；哨兵不变、文件系统无新建删除；执行阶段失败不计为通过 |
-| TC-security-12 | AC-58 | 参数的可达资源边界 | 提交阶段可判者 400 且无作业；执行侧启动 ffmpeg 前可判者失败为 `INFRA` 且无产物；清单之外的本机路径内容不进产物；工作区之外除直通目标外无新建 / 覆盖 / 删除 |
-| TC-security-13 | AC-59 | 远程拉取的目标限制 | 回环、链路本地、共享地址空间、未指定（`0.0.0.0`、`::`）、组播广播、保留段：含解析后命中、多地址命中与重定向命中 → `INPUT_UNREACHABLE` 且监听端未收请求；私有地址（RFC1918、IPv6 ULA）源正常完成；未列类别放行按 AC-59 边界由分类器断言 |
-| TC-security-14 | AC-60 | 协议地址输出目标的形态与地址限制 | 协议地址目标提交接受且产物不落本地工作区、不命中缓存；私有地址接收端收到数据。 |
-| TC-security-15 | AC-61 | 判定地址即连接地址：改指向与多地址落点 | 判定后改指向拒绝类接收端 → 放行侧收到数据、拒绝类侧零连接、作业结果与不改指向相同。 |
-| TC-security-16 | AC-62 | 服务端指引到判定集合之外 | HTTP 重定向、RTMPT 隧道重定向、RTSP SETUP 的 `source`、FTP PASV 各一次 → 被指引接收端零连接，清单记 `blocked`，第二个地址完成。 |
-| TC-security-17 | AC-63 | 各协议族的连接落点与主机名语义 | 逐族推流 → 清单中全部连接与数据报流落在判定集合内，`family` / `purpose` 取 C-141 表中的组合，集合外接收端零连接、零数据报。 |
-| TC-security-18 | AC-64 | 代理、生命周期与判定依据 | 协议地址目标的作业带清单，覆盖接收端连接与数据报流；`connected` 按握手记录判定，送达按 AC-63 判定，不由 `sent` 推断；文件目标与直通目标的作业无该键。 |
-| TC-selfheal-01 | AC-43 | kill 执行中的 Worker → 迁移重跑 | 检测段：kill 后 ≤ 心跳超时窗口加一个巡检 tick，被 kill 的 Worker 翻 offline；有挂起作业，迁移事件写入，含原 worker 标识与名称、原因 `heartbeat_timeout`、该作业的重试次数。 |
-| TC-selfheal-02 | AC-44 | 迁移事件 API 字段契约 | 列表外层键为 `events`；每事件 `targets[]` 为每作业粒度；缺键按「键是否存在」判定；迁移事件表无 target 列 |
-| TC-selfheal-03 | AC-45 | 慢 Worker 驱逐 | 比值口径命中后标记驱逐且不再分配新作业。 |
-| TC-selfheal-04 | AC-45 | 慢 Worker 窗口外自动恢复不可达 | 经过至少两个巡检 tick 与一个心跳周期，面板驱逐标记保持为真，该 Worker 不被派单，标记不因 Server 重启或记录保留时长而消失。 |
-| TC-selfheal-05 | AC-47 | 被驱逐 Worker 的人工清除端到端 | 清除后面板标记消失；该 Worker 在下一个心跳周期内收到新作业。 |
-| TC-selfheal-06 | AC-48 | 人工清除接口的鉴权与错误语义 | 无 token 与错 token 的清除请求均被拒，事后标记仍为真。 |
-| TC-transcode-01 | AC-01,AC-02,AC-03,AC-04 | 单输入基础转码 | 四项全满足：无报错、进度可解析、输出可 ffprobe、与原生输出 diff 一致 |
-| TC-transcode-02 | AC-05 | 多输入合并 | 不报错；输出同时含正确视频与音频流、时长由 shortest 决定 |
-| TC-transcode-03 | AC-06 | 滤镜链不被截断 | 输出分辨率变为 640x480，drawtext 生效 |
-| TC-transcode-04 | AC-07 | 编码器与质量选项正确传递 | 不报错，输出可播放且参数按请求生效 |
-| TC-transcode-05 | AC-08 | 时间裁剪 -ss / -t | 输出时长落在 3s ± 0.1s |
-| TC-transcode-06 | AC-07 | 从含音频流的源提取音频并转码 | 不报错，音频输出可播放 |
-| TC-transcode-07 | AC-09 | 非原生选项名混入转码调用 | `--quiet` 未被消费：banner 照常、token 在作业参数中、作业按未知选项失败；`--server <url>` 成为多余输出候选被提交前拒绝 |
-| TC-transcode-08 | AC-10 | 特殊字符 | 参数完整传递未被截断，输出可播放 |
-| TC-transcode-09 | AC-52,AC-04 | 与 ffmpeg 同名的单横线选项 | 输出与原生 ffmpeg 同参数一致；banner 照常出现；静默配置对照抑制 banner；无解析错误 |
-| TC-transcode-10 | AC-54 | 重新附着由配置面给出作业标识 | 不提交新作业、作业列表无新增行、输出下载成功且 rc=0；参数越界时提交前拒绝并指出 token；标识只在配置文件层时不触发附着；目标已存在时默认拒绝覆盖、`-y` 覆盖、`-n` 立即失败；期限耗尽且作业仍在运行时 rc=2 且作业不被取消 |
+| 旧项 | AC / C | 形态 | 可隔离单测（文件::测试名） | Go 集成旁证 / 保留运行验收原因与入口 |
+|---|---|---|---|---|
+| TC-transcode-01 | AC-01..04 | 保留运行验收 | `pkg/cli/client/client_test.go::TestUploadFile`<br>`pkg/cli/client/progress_line_test.go::TestRenderProgressLine`<br>`pkg/worker/progress_parser_test.go::TestProgressParser_ParseLine` | Go 集成旁证：`pkg/ffmpegopts/consensus_test.go::TestConsensusWithNativeFFmpeg`（选项元数对照）、`pkg/worker/streaming_mp4_real_e2e_test.go::TestProcessJob_StreamingMp4RealFFmpeg`（真实媒体转码）。保留入口：`TC-transcode-01.sh` 用 `cmp` 比较产物与原生产物（非逐像素） |
+| TC-transcode-02 | AC-05 | 保留运行验收 | `pkg/cli/args/parser_test.go::TestParseBasicInput`<br>`pkg/jobargs/jobargs_test.go::TestCheckSubmission` | 双输入流合并与 shortest 时长需真实媒体 |
+| TC-transcode-03 | AC-06 | 保留运行验收 | `pkg/cli/args/parser_test.go::TestParseAllArgsPreserved`<br>`pkg/jobargs/jobargs_test.go::TestCheckStructuredBoundaries`<br>`pkg/encoder/rewrite/engine_vaapi_test.go::TestRewriteVAAPIExtendsUserFilter` | 滤镜链分辨率与 drawtext 像素结果需真实媒体 |
+| TC-transcode-04 | AC-07 | 保留运行验收 | `pkg/cli/args/parser_test.go::TestParseAllArgsPreserved`<br>`pkg/encoder/translator_integration_test.go::TestHEVCTranslation__mapsCRFPresetAndProfile`<br>`pkg/worker/rewrite_adapter_test.go::TestRewriteAdapter_ParseEncoderParamsFromArgs` | 编码器与质量选项按请求生效需真实编码 |
+| TC-transcode-05 | AC-08 | 保留运行验收 | `pkg/cli/args/parser_test.go::TestParseNegativeOptionValue`<br>`pkg/worker/progress_parser_test.go::TestParseSeekWindow` | `-ss`/`-t` 输出时长 3s±0.1s 需真实裁剪 |
+| TC-transcode-06 | AC-07 | 保留运行验收 | `pkg/encoder/rewrite/videoencoder_test.go::TestHasNoVideoOutput`<br>`pkg/encoder/rewrite/outputformat_test.go::TestEngineContainerTarget`<br>`pkg/worker/rewrite_adapter_test.go::TestRewriteAdapter_RewriteArgs` | 音频输出可播放需真实媒体 |
+| TC-transcode-07 | AC-09、F2 | 保留运行验收 | `pkg/cli/args/parser_test.go::TestParsePrivateOptionNamesStayInArgs`<br>`pkg/cli/args/parser_test.go::TestParseRejectsMultipleOutputs`<br>`cmd/cli/parseargs_test.go::TestParseArgs_FormerPrivateOptionsPassThrough` | 保留入口：`TC-transcode-07.sh` 让 ffmpeg 按未知选项失败并核对 banner/token 旁证 |
+| TC-transcode-08 | AC-10 | 保留运行验收 | `pkg/cli/args/parser_test.go::TestParseSpecialCharacterArgs__preserveEveryTokenVerbatim` | 参数向量完整传递由单测承载；保留入口：`TC-transcode-08.sh` 的真实产物可播放 |
+| TC-transcode-09 | AC-52、AC-04 | 保留运行验收 | `cmd/cli/parseargs_test.go::TestParseArgs_CapabilityNames`<br>`cmd/cli/main_test.go::TestRun_QuietSuppressesBannerOnRateLimit` | Go 集成旁证：`pkg/ffmpegopts/consensus_test.go::TestConsensusWithNativeFFmpeg`（真实 ffmpeg 选项面）。保留入口：`TC-transcode-09.sh` 同参数产物与原生一致 |
+| TC-transcode-10 | AC-54 | 等价单测 | `cmd/cli/main_test.go::TestRunResume_DownloadsCompletedJob`<br>`cmd/cli/main_test.go::TestRunResume_WaitsForRunningJob`<br>`cmd/cli/main_test.go::TestRunResume_OverwriteRefusalPrecedesWait`<br>`cmd/cli/main_test.go::TestEnforceOverwritePolicy`<br>`cmd/cli/parseargs_test.go::TestParseArgs_JobIDFromEnvironmentOnly` | rc=2 期限分支见 `cmd/cli/main_test.go::TestRunResume_GiveUpDetaches`；job id 只从环境变量进入，配置层无该字段、不触发附着 |
+| TC-error-01 | AC-11 | 等价单测 | `pkg/cli/args/parser_test.go::TestValidateFileExists` | 错误文本含文件名；无 panic/卡死由解析期退出承载 |
+| TC-error-02 | AC-12 | 等价单测 | `pkg/cli/args/parser_test.go::TestParseMissingValue`<br>`cmd/cli/main_test.go::TestRun_NoArgsReturnsError` | ffmpeg 风格提示，无 panic |
+| TC-error-03 | AC-13 | 等价单测 | `pkg/server/handlers/submit_failure_copy_test.go::TestSubmitFailureCopy_EncoderUnavailable`<br>`pkg/server/handlers/handlers_test.go::TestSubmitJobUnknownEncoderPersistedAsUnavailable`<br>`cmd/cli/main_test.go::TestReportTerminalJob_FailedOther` | 200 + 作业行落 `ENCODER_UNAVAILABLE`；CLI 终态失败 |
+| TC-error-04 | AC-14 | 等价单测 | `cmd/cli/main_test.go::TestRun_NoArgsReturnsError`<br>`cmd/cli/parseargs_test.go::TestParseArgs_NoArgs` | 空调用打印与 `-h` 相同的帮助 |
+| TC-error-05 | AC-15 | 等价单测 | `pkg/cli/client/health_probe_test.go::TestHealthCheckDoesNotRetryRefusedConnection`<br>`pkg/cli/client/health_probe_test.go::TestHealthCheckGivesUpAfterRetryBudget`<br>`pkg/cli/client/health_probe_test.go::TestHealthCheckRetriesStalledProbe` | 3s 壁钟是预算参数的运行口径；单测断言有界失败而非挂死 |
+| TC-error-06 | AC-16 | 等价单测 | `pkg/server/handlers/submit_failure_copy_test.go::TestSubmitFailureCopy_NoWorkerAvailable`<br>`pkg/server/handlers/handlers_test.go::TestSubmitJobNoWorkerAvailable`<br>`cmd/cli/main_test.go::TestExtendWaitForNoWorkerDeadline` | 秒级失败、逐字文案、无新增作业行 |
+| TC-error-07 | AC-17 | 保留运行验收 | `pkg/server/handlers/starvation_sweep_e2e_test.go::TestStarvationSweep__killedWorkerJobFailsAsWorkerCrash`<br>`pkg/server/workerhealth/monitor_test.go::TestMonitorHeartbeatTimeout`<br>`cmd/cli/main_test.go::TestWaitForJobLoop_ExtendsOnceAfterWorkerRevert` | 保留入口：`TC-error-07.sh` 的 `(120s,150s]` 边界与 300s 壁钟需真实计时 |
+| TC-error-08 | AC-18、F7 | 等价单测 | `pkg/worker/lifecycle_test.go::TestProcessJob_PanicReportedWorkerSurvives`<br>`pkg/worker/failure_classify_test.go::TestClassifyFailureSignalDeath`<br>`pkg/worker/direct_output_atomic_test.go::TestProcessJob_DirectOutputFailureLeavesNoPartialOutput`<br>`pkg/cli/client/download_test.go::TestDownloadOutput_AbortedTransferLeavesNoPartialTarget` | 进程崩溃注入；不留下半成品 |
+| TC-error-09 | AC-19 | 等价单测 | `pkg/server/handlers/ac19_submissions_test.go::TestTenConcurrentSubmissions__eachAcceptedJobReachesCompleted`<br>`pkg/server/handlers/ratelimit_timeout_integration_test.go::TestConcurrentSubmissions__admitAtMostLimit` | 逐项追踪十个接受的 job id 到各自 completed；限流计数只作并发旁证 |
+| TC-error-10 | AC-20 | 保留运行验收 | `pkg/server/db/recovery_integration_test.go::TestServerRestartRecovery_FullFlow`<br>`pkg/server/db/recovery_integration_test.go::TestServerRestartRecovery_WithStreamingJobs`<br>`pkg/worker/cache_hit_stream_test.go::TestCacheHitStreamsStderrNotice`<br>`pkg/worker/progress_parser_test.go::TestProgressParser_ParseLine` | 真实 Server/Worker 重启与完整重编需运行验收 |
+| TC-error-11 | AC-51 | 新增单测 | `pkg/cli/args/parser_test.go::TestParseBasicInput`<br>`pkg/cli/args/parser_test.go::TestParseOutputBeforeExplicitInput`<br>`pkg/cli/args/parser_test.go::TestParseRejectsInvocationWithoutInput`<br>`pkg/cli/args/parser_test.go::TestParseRejectsMultipleOutputs`<br>`cmd/cli/transcode_result_test.go::TestRunSingleOutput__downloadsToSelectedTarget`<br>`cmd/cli/main_test.go::TestRunExtraPositional__refusesBeforeContactingServer`<br>`cmd/cli/main_test.go::TestRunMissingInput__refusesBeforeContactingServer` | 成功分支断言选定目标收到产物；拒绝分支同次断言单行 stderr、零请求、不写文件 |
+| TC-error-12 | AC-51 | 新增单测 | `pkg/cli/args/parser_test.go::TestParseRejectsInvocationWithoutInput`<br>`cmd/cli/main_test.go::TestRunMissingInput__refusesBeforeContactingServer` | 拒绝分支含裸位置参数与 `-c:v` 无 `-i` 两种调用；stderr 含 `-i` 修复指引、零请求、不写文件 |
+| TC-encoder-01 | AC-21、F3 | 等价单测 | `pkg/worker/rewrite_adapter_test.go::TestRewriteAdapter_CapabilitiesSummaryMarksReportedHardware`<br>`pkg/worker/rewrite_chain_stream_test.go::TestStderrBatcherCarriesRewriteChainLine`<br>`pkg/encoder/rewrite/outputformat_test.go::TestEngineContainerTarget` | 自动选择行与能力行；目标族由容器判定 |
+| TC-encoder-02 | AC-22、F6 | 等价单测 | `pkg/worker/encoder_fallback_test.go::TestEncoderFallback_IsCrossFormatFallback`<br>`pkg/worker/encoder_fallback_test.go::TestEncoderFallback_CrossFormatChainEntryRefused`<br>`pkg/server/scheduler/scheduler_test.go::TestSchedulerEncoderFallbackDifferentCodecFamily`<br>`pkg/worker/rewrite_adapter_test.go::TestRewriteAdapter_EncoderSpellingFallback` | 同族降级、跨格式拒绝 |
+| TC-encoder-03 | AC-23、F4 | 等价单测 | `pkg/worker/rewrite_adapter_test.go::TestRewriteAdapter_AutoHWUpgradeReportsParamFate`<br>`pkg/worker/rewrite_adapter_test.go::TestRewriteAdapter_ShouldRewrite`<br>`pkg/encoder/rewrite/classifier_test.go::TestScenarioClassifier_SelectTargetEncoder` | 升级开关两侧 |
+| TC-encoder-04 | AC-24 | 等价单测 | `pkg/encoder/rewrite/engine_integration_test.go::TestParamFateLine__reportsEachUserParam`<br>`pkg/encoder/rewrite/engine_integration_test.go::TestNoUserParams__noParamFateLine`<br>`pkg/worker/rewrite_adapter_test.go::TestRewriteAdapter_ParamFateNamesUserParams`<br>`pkg/encoder/translator_integration_test.go::TestH264Translation__mapsAllParametersAndSuppressesRC` | `-crf`/`-preset` 映射与参数去向行 |
+| TC-encoder-05 | AC-25 | 等价单测 | `pkg/worker/capabilities/detector_test.go::TestDetector_Detect_DropsUnprovenHardware`<br>`pkg/worker/capabilities/detector_test.go::TestFilterProvenEncoders`<br>`pkg/worker/rewrite_adapter_test.go::TestRewriteAdapter_CapabilitiesSummaryMarksReportedHardware`<br>`pkg/server/handlers/handlers_test.go::TestRegisterWorker_DerivesVideoEncoders` | 仅通过者列为可用；`[HW]` 只在能力摘要 |
+| TC-encoder-06 | AC-21 | 保留运行验收 | `pkg/encoder/rewrite/videoencoder_test.go::TestHasNoVideoOutput`<br>`pkg/encoder/rewrite/outputformat_test.go::TestEngineContainerTarget`<br>`pkg/worker/rewrite_adapter_test.go::TestRewriteAdapter_RewriteArgs` | 三种无视频输出需真实 ffprobe 确认无视频流 |
+| TC-encoder-07 | AC-23 | 保留运行验收 | `pkg/worker/rewrite_adapter_test.go::TestRewriteAdapter_ExplicitEncoderSpellings`<br>`pkg/worker/rewrite_adapter_test.go::TestRewriteAdapter_ParseEncoderFromArgs`<br>`pkg/encoder/rewrite/videoencoder_test.go::TestParseVideoEncoderFlags`<br>`pkg/encoder/rewrite/videoencoder_test.go::TestReplacePrimaryVideoEncoderCopyGuard` | 输出编码器为请求值需真实 ffprobe |
+| TC-encoder-08 | AC-21 | 保留运行验收 | `pkg/encoder/rewrite/outputformat_test.go::TestEngineContainerTarget`<br>`pkg/encoder/rewrite/outputformat_test.go::TestOutputFormat` | 目标族不可判定时按 ffmpeg 默认完成需真实执行 |
+| TC-encoder-09 | AC-23 | 保留运行验收 | `pkg/worker/rewrite_adapter_test.go::TestRewriteAdapter_RewriteArgs_InlineCodecForm`<br>`pkg/encoder/rewrite/videoencoder_test.go::TestHasInlineVideoEncoderSyntax`<br>`pkg/encoder/rewrite/engine_test.go::TestEngineCoordinator_BuildRewrittenArgs` | `=` 写法原样执行、ffmpeg 报错 rc≠0 需真实执行 |
+| TC-encoder-10 | AC-65、C-143 | 保留运行验收 | `pkg/worker/capabilities/detector_test.go::TestDetector_Detect_ReportsOnlyProvenVAAPINode`<br>`pkg/worker/capabilities/detector_test.go::TestProbeEncodersOrdersAndBindsProof`<br>`pkg/encoder/rewrite/injector_test.go::TestDefaultDeviceSelectorUsesProvenPath` | 多 `/dev/dri` 拓扑与真实产物解码 |
+| TC-encoder-11 | AC-65、C-143 | 保留运行验收 | `pkg/worker/capabilities/detector_test.go::TestProbeCandidatesVAAPICoversEveryAccessibleDRMNode`<br>`pkg/worker/capabilities/detector_test.go::TestProbeEncodersOrdersAndBindsProof`<br>`pkg/encoder/rewrite/injector_test.go::TestHardwareInjectorUsesProvenVAAPIPath` | 双节点均可用时的字节序优先路径需真实 VAAPI |
+| TC-encoder-12 | AC-66、C-145 | 保留运行验收 | `pkg/encoder/rewrite/classifier_test.go::TestUnavailableVulkanFallsBackToSoftware`<br>`pkg/worker/retry_executor_test.go::TestPlanEncodingRetry_ConfirmedUnavailableSwitchesFamily`<br>`pkg/worker/attempt_notify_test.go::TestAttemptNotifierRecordsEveryAttempt` | 全节点 VAAPI 不可用与首轮前回退需真实拓扑 |
+| TC-encoder-13 | AC-67、C-144 | 等价单测 | `pkg/worker/capabilities/detector_test.go::TestProbeEncodersExpiredBudgetStartsNothing`<br>`pkg/worker/capabilities/detector_test.go::TestProbeResultClassification`<br>`pkg/worker/capabilities/detector_test.go::TestProbeEncodersLogsEveryEvent` | 预算耗尽/失败记录由替身探测断言 |
+| TC-encoder-14 | AC-68、C-146、F4 | 等价单测 | `pkg/worker/retry_executor_test.go::TestPlanEncodingRetry_UserSelectedEncoderIsKept`<br>`pkg/worker/retry_executor_test.go::TestPlanEncodingRetry_KeepsUserDevice`<br>`pkg/worker/encoding_retry_test.go::TestEncodingRetry_NoPlanStartsNoProcess`<br>`pkg/worker/failure_classify_test.go::TestClassifyFailureDiskFull` | 保留用户选择；DISK_FULL 不重试 |
+| TC-encoder-15 | AC-68、C-146 | 等价单测 | `pkg/worker/retry_executor_test.go::TestPlanEncodingRetry_AutoSelectedInitFailureUsesSameFamily`<br>`pkg/worker/encoding_retry_test.go::TestEncodingRetry_SwitchesFamilyExactlyOnce`<br>`pkg/worker/attempt_notify_test.go::TestAttemptNotifierRecordsEveryAttempt` | 同族重试仅一次、通知在首轮失败后 |
+| TC-datachan-01 | AC-32 | 保留运行验收 | `cmd/cli/remote_input_test.go::TestRunRemoteInput__skipsUploadAndKeepsTokenOutOfStderr`<br>`pkg/worker/data_channel_test.go::TestClient_DownloadInput_HTTPRemote`<br>`pkg/worker/data_channel_test.go::TestClient_DownloadInput_RemoteURL_InputAuthHeader`<br>`pkg/worker/trust_boundary_test.go::TestDownloadedInputLandingNameIsPositional` | 保留入口：`TC-datachan-01.sh` 的真实拉取与 ffprobe 时长 |
+| TC-datachan-02 | AC-33 | 等价单测 | `pkg/worker/report_input_unreachable_test.go::TestReportInputDownloadFailureFriendlyMessage`<br>`pkg/worker/report_input_unreachable_test.go::TestReportInputDownloadFailureServerFileKeepsRawMessage`<br>`pkg/worker/failure_classify_test.go::TestClassifyInputDownloadFailure` | 终态分类 `INPUT_UNREACHABLE` |
+| TC-datachan-03 | AC-34 | 保留运行验收 | `pkg/worker/streaming_mp4_e2e_test.go::TestProcessJob_StreamingMp4SingleOutputDash`<br>`pkg/worker/streaming_mp4_real_e2e_test.go::TestProcessJob_StreamingMp4RealFFmpeg`<br>`pkg/worker/data_channel_test.go::TestClient_SendStdoutChunk_BinaryIntegrity`<br>`pkg/worker/streaming_cancel_test.go::TestStreamingCancelWatch_CancelsOnServerCancel`<br>`pkg/worker/lifecycle_test.go::TestExecutor_ProcessGroupKill` | 实时回流与中断后 15s 内无子进程需运行验收 |
+| TC-datachan-04 | AC-35 | 等价单测 | `pkg/cli/args/streaming_test.go::TestStreamingOutputError`<br>`pkg/cli/args/streaming_test.go::TestValidateStreamingOutputFormat`<br>`pkg/cli/args/streaming_test.go::TestStreamingOutputErrorOffersOnlyPositionalOutput` | 提交前拒绝两侧；可流式容器不误拒 |
+| TC-datachan-05 | AC-36 | 等价单测 | `pkg/worker/cache_integration_test.go::TestCache__secondRunHitsWithoutRedownload`<br>`pkg/worker/cache_integration_test.go::TestDifferentJobs__cacheUnderDistinctKeys`<br>`pkg/worker/cache_integration_test.go::TestReorderedFlags__produceDistinctCacheKeys`<br>`pkg/worker/cache_hit_stream_test.go::TestCacheHitStreamsStderrNotice` | 二次命中行与参数隔离 |
+| TC-datachan-06 | AC-37 | 等价单测 | `pkg/worker/cache_test.go::TestCacheTTLExpiration`<br>`pkg/worker/cache_hardening_test.go::TestEvictExpiredUsesPerEntryTTL`<br>`pkg/worker/cache_test.go::TestCachePutTriggersLRUEviction`<br>`pkg/worker/cache_test.go::TestCacheLRUEviction` | TTL/LRU 与体积上限 |
+| TC-datachan-07 | AC-46 | 保留运行验收 | `pkg/server/handlers/chunk_upload_test.go::TestCompleteChunkUpload_ConcurrentAssemblesOnce`<br>`pkg/server/handlers/chunk_upload_test.go::TestCompleteChunkUpload_ChecksumMismatchLeavesNoFile`<br>`pkg/server/storage/chunk_storage_test.go::TestAssembleChunks`<br>`pkg/cli/client/client_test.go::TestUploadFileChunked` | >100MiB 上传+转码 E2E 需运行验收 |
+| TC-observability-01 | AC-38 | 新增单测 | `pkg/server/handlers/probe_contract_test.go::TestProbeResponse__injectsRffmpegMetadataAndKeepsStreams` | 完整比较 `format`/`streams`；产物已上传但未终态时不得返回；终态后 1s 内返回 |
+| TC-observability-02 | AC-39 | 新增单测 | `pkg/cli/client/client_test.go::TestProbeRejectionKeepsClassificationCode`<br>`cmd/cli/probe_rejection_test.go::TestRunProbeRejection__workerUnavailablePrintsOneVerbatimLine`<br>`pkg/server/handlers/probe_contract_test.go::TestProbeNoLiveWorker__returns503WithoutJobRow`<br>`pkg/server/handlers/probe_contract_test.go::TestProbeInvalidInput__returns400WithoutCreatingJobRow` | 合法输入 + 无存活 Worker：503、rc≠0、逐字单行、Server 无 probe 行；400 分支只作 AC-50 旁证 |
+| TC-observability-03 | AC-40 | 保留运行验收 | `pkg/server/handlers/progress_monotonic_test.go::TestJobProgressNeverRegresses`<br>`pkg/worker/progress_parser_test.go::TestProgressRouter_ProgressNeverRegresses`<br>`pkg/worker/progress_parser_test.go::TestProgressParser_ETACertifiedWithinTolerance`<br>`pkg/worker/progress_parser_test.go::TestProgressParser_StepBetweenRenderedRowsRendersNa`<br>`pkg/worker/progress_parser_test.go::TestProgressParser_SparseSamplesNotCertified`<br>`pkg/worker/progress_parser_test.go::TestProgressParser__rendersAccurateETASamplesForAcceptanceTimeline`<br>`pkg/worker/progress_parser_test.go::TestProgressRouter_SendFinal`<br>`pkg/cli/client/progress_line_test.go::TestRenderProgressLine` | 保留入口：`TC-observability-03.sh` 真实日志的末条 100%、缺口行与每行恒在；ETA 误差/阶跃/样本不足已由模拟时间线单测承载 |
+| TC-observability-04 | AC-41 | 新增单测 | `pkg/server/handlers/worker_health_contract_test.go::TestWorkerHealth__emitsEveryFixedKeyAndTopLevelLastHeartbeat`<br>`pkg/server/handlers/handlers_test.go::TestWorkerHealthInListResponse` | 注册态与活跃心跳应答各自独立解码；两次都断言完整键集合与顶层 `last_heartbeat` |
+| TC-observability-05 | AC-42 | 等价单测 | `pkg/worker/failure_classify_test.go::TestClassifyFailure`<br>`pkg/worker/failure_classify_test.go::TestFailureType_Retryable`<br>`pkg/worker/failure_matrix_e2e_test.go::TestFailureClassificationMatrixCoversAllTypes`<br>`pkg/server/handlers/handlers_test.go::TestUpdateJobFailureTypeAllEnumsAccepted`<br>`pkg/server/handlers/starvation_sweep_e2e_test.go::TestStarvationSweep__killedWorkerJobFailsAsWorkerCrash`<br>`pkg/server/db/db_test.go::TestFailureTypeRetryablePersisted` | 9 类分类与 retryable 全表；`WORKER_CRASH` 两分支 |
+| TC-observability-06 | AC-50 | 新增单测 | `pkg/server/handlers/input_exists_test.go::TestClassifyProbeInput`<br>`pkg/server/handlers/input_exists_test.go::TestClassifyProbeInputUndeclaredSpace`<br>`pkg/server/handlers/probe_contract_test.go::TestProbeInvalidInput__returns400WithoutCreatingJobRow`<br>`pkg/server/handlers/probe_contract_test.go::TestProbeFailure__reportsProbeFailedAndKeepsOneFailedRow`<br>`pkg/server/handlers/handlers_test.go::TestProbeURLWithDotDotPassesValidation` | 根内本地 `..`、相对、根外、非 http(s) 均 400 且行数不变；URL 的 `..` 为应放行对照；缺失直传路径 500 `probe_failed` 一条失败行 |
+| TC-security-01 | AC-26 | 等价单测 | `pkg/server/auth/auth_test.go::TestMiddleware_NoToken`<br>`pkg/server/auth/auth_test.go::TestMiddleware_MissingAuthHeader`<br>`pkg/server/auth/auth_integration_test.go::TestEmptyConfiguredToken__rejectsEveryRequest`<br>`pkg/server/handlers/auth_handler_test.go::TestSubmitJob_RejectsUnauthenticated` | 401 且不回退本地执行 |
+| TC-security-02 | AC-27 | 等价单测 | `pkg/server/auth/auth_test.go::TestMiddleware_InvalidToken`<br>`pkg/server/auth/auth_test.go::TestMiddleware_HealthInvalidCredential`<br>`pkg/cli/client/client_test.go::TestUploadFileAuthRejected` | 401 且提示明确 |
+| TC-security-03 | AC-28 | 新增单测 | `cmd/cli/diaglog_test.go::TestRedactSecrets`<br>`cmd/cli/diaglog_token_test.go::TestPreSubmitFailureLog__existsWithoutToken`<br>`cmd/cli/remote_input_test.go::TestRunRemoteInput__skipsUploadAndKeepsTokenOutOfStderr`<br>`pkg/cli/client/token_scope_test.go::TestSubmitJob__sendsTokenOnlyInAuthorizationHeader`<br>`pkg/server/handlers/token_job_object_test.go::TestSubmitJob__persistedJobObjectCarriesNoToken` | 实际作业行与 API 不含令牌；提交前失败生成诊断文件且脱敏；banner/stderr/请求体不含令牌 |
+| TC-security-04 | AC-29 | 新增单测 | `pkg/server/handlers/ratelimit_timeout_integration_test.go::TestRateLimit__rejectsSubmissionBeyondLimit`<br>`pkg/server/handlers/ratelimit_timeout_integration_test.go::TestRateLimitedSubmit__returns429WithRetryIn`<br>`pkg/server/handlers/rate_limit_no_row_test.go::TestRateLimitedSubmit__createsNoJobRow`<br>`pkg/server/handlers/submit_failure_copy_test.go::TestSubmitFailureCopy_RateLimitExceeded`<br>`pkg/cli/client/submit_retry_test.go::TestSubmitJobWithOptions_NoRetryByDefault` | 超限不排队、不创建 |
+| TC-security-05 | AC-30 | 保留运行验收 | `pkg/cli/client/submit_retry_test.go::TestSubmitJobWithOptions_RetriesRateLimit`<br>`pkg/cli/client/submit_retry_test.go::TestSubmitJobWithOptions_RetriesSubmitConflict`<br>`pkg/cli/client/submit_retry_test.go::TestSubmitJobWithOptions_RetryExhausted` | 13 个并发 CLI 进程与静默重投需运行验收 |
+| TC-security-06 | AC-31 | 保留运行验收 | `pkg/worker/timeout_budget_test.go::TestProcessJob_ShortTimeoutReachesFFmpegAndClassifiesTimeout`<br>`pkg/worker/timeout_budget_test.go::TestProcessJob_RetryTimeoutClassifiedAsTimeout`<br>`pkg/worker/direct_output_atomic_test.go::TestProcessJob_DirectOutputTimeoutLeavesNoPartialOutput`<br>`pkg/cli/client/client_test.go::TestSubmitJobTimeoutSentAsDuration` | 真实 1080p 编码壁钟与进程树需运行验收 |
+| TC-security-07 | AC-49 | 新增单测 | `pkg/server/auth/auth_test.go::TestMiddleware_HealthValidCredential`<br>`pkg/server/auth/auth_test.go::TestMiddleware_HealthEmptyCredentialField`<br>`pkg/server/auth/auth_test.go::TestMiddleware_TokenlessHealthCredential`<br>`pkg/server/auth/health_rejection_test.go::TestHealthInvalidCredential__responseCarriesNoHealthFields`<br>`pkg/server/handlers/handlers_test.go::TestHealthEndpoint`<br>`pkg/server/handlers/handlers_test.go::TestHealthEndpointEmptyVersionKeepsDiagnosticKeys` | 三态键集合；401 不含健康字段 |
+| TC-security-08 | AC-53 | 等价单测 | `pkg/cli/config/config_test.go::TestCurrentDirTrust`<br>`pkg/cli/config/config_test.go::TestCurrentDirOwnerMismatch`<br>`pkg/cli/config/config_test.go::TestLoadLayerPrecedence` | 组/其他可写、目录、FIFO、符号链接跳过；可信层优先 |
+| TC-security-09 | AC-55 | 保留运行验收 | `pkg/pathutil/space_classify_test.go::TestClassifyInput`<br>`pkg/pathutil/space_classify_test.go::TestClassifyInputWithoutSpace`<br>`pkg/server/handlers/input_exists_test.go::TestClassifyProbeInput`<br>`pkg/server/handlers/submit_rejections_test.go::TestSubmitRejections__return400WithoutCreatingJobRowOrWriting` | 保留入口：`TC-security-09.sh` 的三形态真实转码；拒绝分支 400、零作业行、空间不变由单测承载 |
+| TC-security-10 | AC-56 | 保留运行验收 | `pkg/pathutil/space_classify_test.go::TestClassifyOutputTarget`<br>`pkg/server/handlers/submit_rejections_test.go::TestSubmitRejections__return400WithoutCreatingJobRowOrWriting`<br>`pkg/server/handlers/handlers_test.go::TestSubmitJobOutputFilenameTraversalRejected`<br>`pkg/worker/direct_output_atomic_test.go::TestProcessJob_DirectOutputStagesInsideWorkspace`<br>`pkg/worker/direct_output_atomic_test.go::TestProcessJob_DirectOutputSuccessRenamesIntoPlace` | 拒绝：直通字段/输出名各自独立触发，400、零作业、哨兵与目录不变；保留入口：合法产物 ffprobe 与执行期工作区外无变更 |
+| TC-security-11 | AC-57 | 保留运行验收 | `pkg/server/handlers/submit_rejections_test.go::TestSubmitRejections__return400WithoutCreatingJobRowOrWriting`<br>`pkg/server/handlers/handlers_test.go::TestSubmitJobDirectPathTraversalRejected`<br>`pkg/worker/sharedfs_test.go::TestProcessJob_DirectOutputTraversalRejected`<br>`pkg/worker/stale_output_cleanup_test.go::TestProcessJob_RejectsTraversalJobID` | 提交期穿越输入/输出 400、零作业、哨兵与目录不变；保留入口：执行阶段失败不计通过（`TC-security-11.sh`） |
+| TC-security-12 | AC-58 | 保留运行验收 | `pkg/jobargs/jobargs_test.go::TestCheckSubmission`<br>`pkg/jobargs/jobargs_test.go::TestCheckStructuredBoundaries`<br>`pkg/jobargs/jobargs_test.go::TestCheckExecution`<br>`pkg/worker/trust_boundary_test.go::TestJobArgumentsOutsideTheManifestFailBeforeFFmpeg`<br>`pkg/server/handlers/submit_rejections_test.go::TestSubmitRejections__return400WithoutCreatingJobRowOrWriting` | 清单外输入单独触发（与合法对照只差待判输入）；保留入口：清单外本机内容不进真实产物 |
+| TC-security-13 | AC-59 | 保留运行验收 | `pkg/addrpolicy/addrpolicy_test.go::TestDeniedClass__namesEveryAddressClass`<br>`pkg/addrpolicy/addrpolicy_test.go::TestResolve__refusesLiteralAddressInDeniedClass`<br>`pkg/addrpolicy/addrpolicy_test.go::TestCheckInputURL__rejectsNonHTTPAndHostlessTargets`<br>`pkg/addrpolicy/addrpolicy_test.go::TestLiteralAddrCoversNumericSpellings`<br>`pkg/worker/trust_boundary_test.go::TestRemoteInputClientJudgesRedirectHops`<br>`pkg/worker/trust_boundary_test.go::TestRemoteInputClientRefusesDeniedTargetBeforeConnect` | 保留入口：`TC-security-13.sh` 的真实监听端零请求与私有地址源；分类/重定向再判定由单测承载 |
+| TC-security-14 | AC-60 | 保留运行验收 | `pkg/encoder/rewrite/outputformat_test.go::TestEngineContainerTarget`<br>`pkg/worker/protocol_target_test.go::TestProcessJobProtocolTargetIsHandedToFFmpeg`<br>`pkg/worker/protocol_target_test.go::TestProcessJobDeniedProtocolTargetFailsBeforeFFmpeg`<br>`pkg/server/handlers/handlers_test.go::TestSubmitJobOutputFilenameProtocolAddressAccepted`<br>`pkg/server/handlers/handlers_test.go::TestSubmitJobOutputFilenameProtocolAddressDenied` | 私有地址接收端收到数据、不落本地工作区需运行验收 |
+| TC-security-15 | AC-61 | 保留运行验收 | `pkg/worker/pushrelay_test.go::TestJudgedTCPRelayPublishesEstablishedBeforeObserved`<br>`pkg/worker/pushrelay_test.go::TestJudgedTCPRelayForwardsAfterEstablishedDial`<br>`pkg/worker/pushproxy_test.go::TestJudgedHTTPProxyPinsAttemptTarget`<br>`pkg/worker/pushproxy_test.go::TestJudgedHTTPProxyTracksUpstreamDial`<br>`pkg/worker/pushrtsps_udp_e2e_test.go::TestTLSHalfHandshakeFallsBackToSecondJudgedAddress` | 真实改指向/多地址落点需运行验收 |
+| TC-security-16 | AC-62 | 保留运行验收 | `pkg/worker/pushkinds_e2e_test.go::TestPushFTPPassiveGuidanceOutsideJudgedSetIsBlocked`<br>`pkg/worker/pushkinds_e2e_test.go::TestPushGuidedSourceOutsideJudgedSetIsBlocked`<br>`pkg/worker/pushkinds_e2e_test.go::TestPushRequestProxyOutsideJudgedSetIsBlocked`<br>`pkg/worker/pushproxy_test.go::TestJudgedHTTPProxyBlocksRedirectTarget`<br>`pkg/worker/pushrtsp_test.go::TestRTSPRewriterRefusesGuidedSourceOutsideSet` | 各协议指引到判定集合外需真实夹具 |
+| TC-security-17 | AC-63 | 保留运行验收 | `pkg/worker/pushkinds_e2e_test.go::TestPushConnectionsRecordProMPEGFECStreams`<br>`pkg/worker/pushkinds_e2e_test.go::TestPushConnectionsRecordFTPDataConnection`<br>`pkg/worker/pushkinds_e2e_test.go::TestPushConnectionsRecordRTSPUDPMediaAsDerived`<br>`pkg/worker/pushconnections_e2e_test.go::TestPushConnectionsRecordRealDatagramFlow`<br>`pkg/worker/pushconnections_e2e_test.go::TestPushFamilyOutsideTableFailsInfraWithEmptyList` | 逐族真实监听与 `family`/`purpose` 组合需运行验收 |
+| TC-security-18 | AC-64 | 保留运行验收 | `pkg/protocol/types_test.go::TestJobStatusResponsePushConnectionsArrayOnTheWire`<br>`pkg/server/handlers/push_connections_test.go::TestPushConnectionsRoundTripThroughAPI`<br>`pkg/server/handlers/push_connections_test.go::TestPushConnectionsPreservedWhenReportOmitsList`<br>`pkg/worker/pushproxy_test.go::TestClearedPushProxyEnvNeutralisesEveryInheritedProxyName`<br>`pkg/worker/pushretry_e2e_test.go::TestPushFailureAfterDeliveryIsNotRetried` | 真实代理/生命周期与 TLS 回退需运行验收 |
+| TC-selfheal-01 | AC-43 | 等价单测 | `pkg/server/workerhealth/monitor_test.go::TestWorkerHeartbeatTimeout__migratesJobToLiveWorker`<br>`pkg/server/workerhealth/monitor_test.go::TestMonitorHeartbeatTimeout`<br>`pkg/server/workerhealth/migration_observability_test.go::TestMigrationEventObservableViaMonitorLoop`<br>`pkg/server/workerhealth/migration_observability_test.go::TestMigrationEventRetryCountIsCumulative`<br>`pkg/server/db/migration_test.go::TestMigrateJobsFromWorker` | 宕机检测、迁移事件、重试计数 |
+| TC-selfheal-02 | AC-44 | 新增单测 | `pkg/server/handlers/migration_events_test.go::TestListMigrationEvents`<br>`pkg/server/handlers/migration_events_test.go::TestGetMigrationEventTargets`<br>`pkg/server/handlers/migration_target_contract_test.go::TestMigrationTargets__unresolvedTargetOmitsOnlyTheTargetKeys`<br>`pkg/server/db/migration_schema_test.go::TestMigrationEventsTable__hasNoTargetColumn` | 外层 `events`、每作业 `targets[]`、按键存在判定、无 target 列 |
+| TC-selfheal-03 | AC-45 | 等价单测 | `pkg/server/workerhealth/statetable_test.go::TestDetectSlowWorkers_SlowNodeDetected`<br>`pkg/server/workerhealth/slow_worker_eviction_e2e_test.go::TestThroughputDrivenSlowWorker__evictedAndNotScheduled`<br>`pkg/server/workerhealth/monitor_test.go::TestSlowNodeEvictionViaMonitor`<br>`pkg/server/handlers/handlers_test.go::TestPullWorkerJobs_EvictedPrecedesOffline` | 比值驱逐后不再派单 |
+| TC-selfheal-04 | AC-45 | 等价单测 | `pkg/server/workerhealth/statetable_test.go::TestDetectSlowWorkers_PoolCollapseKeepsEviction`<br>`pkg/server/workerhealth/statetable_test.go::TestDetectSlowWorkers_NoRecoveryWithoutThroughputSample`<br>`pkg/server/workerhealth/slow_worker_eviction_e2e_test.go::TestCollapsedSamplePool__keepsExistingEviction`<br>`pkg/server/db/eviction_restart_test.go::TestEvictionMarkSurvivesRestartRecovery` | 窗口外不自动恢复、重启保持 |
+| TC-selfheal-05 | AC-47 | 等价单测 | `pkg/server/handlers/admin_clear_eviction_test.go::TestAdminClearWorkerEvictionReleasesMark`<br>`pkg/server/db/eviction_clear_test.go::TestClearWorkerEvictionRecordsRecovery`<br>`pkg/server/workerhealth/manual_clear_test.go::TestManualClearLeavesWorkerReEvictable` | 清除后标记消失并恢复派单 |
+| TC-selfheal-06 | AC-48 | 等价单测 | `pkg/server/handlers/admin_clear_eviction_test.go::TestAdminClearWorkerEvictionRequiresAuth`<br>`pkg/server/handlers/admin_clear_eviction_test.go::TestAdminClearWorkerEvictionErrorSemantics` | 无/错 token 均拒，标记保持 |
 
 ## 4. 单测命名规范
 

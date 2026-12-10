@@ -798,6 +798,41 @@ func TestParsePrivateOptionNamesStayInArgs(t *testing.T) {
 	}
 }
 
+// TestParseSpecialCharacterArgs__preserveEveryTokenVerbatim pins AC-10: the
+// argument list is a vector, so spaces, quotes, percent signs, semicolons and
+// filter punctuation reach the worker unchanged. Only the input path is
+// substituted; nothing is re-split or shell-quoted on the way.
+func TestParseSpecialCharacterArgs__preserveEveryTokenVerbatim(t *testing.T) {
+	p := NewParser()
+	title := `title=Chapter 1: "Intro"; 100%`
+	filter := `drawtext=text='Hello, world!':fontsize=32`
+	args := []string{
+		"-i", "in file (1).mp4",
+		"-metadata", title,
+		"-vf", filter,
+		"out file.mp4",
+	}
+	result, err := p.Parse(args)
+	if err != nil {
+		t.Fatalf("Parse(%v) error = %v", args, err)
+	}
+	if len(result.InputFiles) != 1 || result.InputFiles[0] != "in file (1).mp4" {
+		t.Errorf("InputFiles = %v, want [in file (1).mp4]", result.InputFiles)
+	}
+	if result.OutputFile != "out file.mp4" {
+		t.Errorf("OutputFile = %q, want %q", result.OutputFile, "out file.mp4")
+	}
+	want := []string{"-i", "<INPUT_FILE>", "-metadata", title, "-vf", filter}
+	if got := strings.Join(result.AllArgs, "\x00"); got != strings.Join(want, "\x00") {
+		t.Errorf("AllArgs = %q, want %q", result.AllArgs, want)
+	}
+	for _, token := range result.AllArgs {
+		if token == "" {
+			t.Error("AllArgs carries an empty token; a special character was split off")
+		}
+	}
+}
+
 // TestParseSeparator covers C-7's "--" semantics: after the separator no token
 // is an option, so an -i there is a positional, and the non-option positionals
 // are output candidates for C-6.
