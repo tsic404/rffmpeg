@@ -19,18 +19,18 @@ AC / TC 编号在该设计中冻结；本仓不重排、不改写，只在
 
 ## 2. Go 测试（`go test ./...`）
 
-30 个包、247 个 `*_test.go`，共 1700 个 `TestXxx`。下表按包给出文件数、
-用例数和外部依赖；除注明外均为进程内逻辑测试。
+30 个包、266 个 `*_test.go`，共 1941 个 `TestXxx`。下表按包给出文件数、
+用例数和外部依赖；除注明外均为进程内逻辑测试。覆盖率口径见 §2.2。
 
 | 包 | 测试文件 | Test 数 | 外部依赖 |
 |---|---:|---:|---|
-| `cmd/cli` | 6 | 112 | ffmpeg/ffprobe |
-| `cmd/server` | 5 | 6 | 无 |
-| `cmd/worker` | 1 | 15 | 无 |
+| `cmd/cli` | 9 | 125 | ffmpeg/ffprobe |
+| `cmd/server` | 7 | 23 | 无 |
+| `cmd/worker` | 2 | 23 | 无 |
 | `pkg/addrpolicy` | 1 | 6 | 无 |
 | `pkg/audit` | 3 | 34 | 无 |
 | `pkg/cli/args` | 4 | 30 | 无 |
-| `pkg/cli/client` | 21 | 99 | 无 |
+| `pkg/cli/client` | 23 | 125 | 无 |
 | `pkg/cli/config` | 1 | 8 | 无 |
 | `pkg/config` | 2 | 36 | 无 |
 | `pkg/encoder` | 10 | 181 | 无 |
@@ -38,21 +38,21 @@ AC / TC 编号在该设计中冻结；本仓不重排、不改写，只在
 | `pkg/ffmpegopts` | 3 | 9 | ffmpeg/ffprobe |
 | `pkg/jobargs` | 1 | 3 | 无 |
 | `pkg/pathutil` | 2 | 8 | 无 |
-| `pkg/protocol` | 1 | 10 | 无 |
+| `pkg/protocol` | 2 | 39 | 无 |
 | `pkg/server/accesslog` | 1 | 5 | 无 |
 | `pkg/server/auth` | 3 | 20 | 无 |
-| `pkg/server/db` | 20 | 132 | 无 |
-| `pkg/server/handlers` | 30 | 173 | 无 |
+| `pkg/server/db` | 21 | 163 | 无 |
+| `pkg/server/handlers` | 35 | 213 | 无 |
 | `pkg/server/ratelimit` | 2 | 8 | 无 |
 | `pkg/server/scheduler` | 11 | 50 | 无 |
 | `pkg/server/storage` | 3 | 28 | 无 |
 | `pkg/server/transport` | 1 | 8 | 无 |
 | `pkg/server/websocket` | 7 | 18 | 无 |
 | `pkg/server/workerhealth` | 13 | 73 | 无 |
-| `pkg/tls` | 1 | 7 | 无 |
+| `pkg/tls` | 4 | 64 | 无 |
 | `pkg/worker` | 77 | 460 | ffmpeg/ffprobe、POSIX sh、go 工具链、sudo/loop 设备（缺失时跳过） |
 | `pkg/worker/capabilities` | 1 | 23 | 无 |
-| `pkg/worker/gpu` | 4 | 32 | POSIX sh；`nvidia-smi` 存在与否改变分支 |
+| `pkg/worker/gpu` | 5 | 53 | POSIX sh；`nvidia-smi` 存在与否改变分支 |
 | `pkg/worker/workerconfig` | 1 | 27 | 无 |
 
 ### 2.1 会执行真实外部进程的 Go 测试文件
@@ -82,6 +82,59 @@ Ubuntu 24.04 + Jellyfin ffmpeg 8.1.2-4；缺工具时测试按自身 `Skip`
 其余 `pkg/worker` 测试使用 shell / Go 生成的 mock ffmpeg（例如
 `hw_codec_check_test.go`、`failure_matrix_e2e_test.go`、`streaming_mp4_e2e_test.go`），
 不需要真实媒体工具。
+
+§2.1 的文件是可执行的集成旁证，不等于单测覆盖率口径内的用例：口径由
+`scripts/unit-profile-skip.txt` 逐项列出（见 §2.2），只排除真正调用真实
+ffmpeg/ffprobe、真实媒体、宿主硬件或编译型辅助二进制的用例；只做夹具语法校验
+（`sh -n`）或用脚本夹具冒充外部进程的用例仍算单测，外部行为已由替身替换。
+
+### 2.2 单测覆盖率口径（冻结）
+
+父单要求每个实现仓单测覆盖率 ≥80%。本仓的口径只计**隔离单测**，同时保留全模块
+生产分母；本地与 CI 共用唯一入口：
+
+```bash
+./scripts/check-coverage.sh   # 本地与 CI 的 coverage job，唯一正式入口
+```
+
+脚本内部：按 `scripts/unit-profile-skip.txt` 生成 `-skip` 正则，用
+`-coverpkg=./...` 对全模块做一次插桩运行、固定写 `coverage.out`，再按原始语句数
+裁决。筛选和插桩都封装在脚本里，不提供可复制的不完整“等价命令”。
+
+- **单测筛选**：`scripts/unit-profile-skip.txt` 逐项列出依赖真实 ffmpeg/ffprobe、
+  真实媒体、宿主硬件（`/dev/dri`、`nvidia-smi`、真实 `/sys`）、`/proc` 与内核调度、
+  sudo/loop 或编译型辅助二进制的用例（含 §2.1 的集成旁证与少量外调真实探测的
+  cache 用例）。覆盖率运行按名单跳过，这些用例仍在 `check` job 的
+  `go test -race ./...` 中独立执行。名单在运行前用 `go test -list` 校验：用例被
+  改名或删除而名单未同步时门禁直接失败，不会静默放宽口径。
+- **替身守卫**：脚本把 `ffmpeg`/`ffprobe` 换成会记录调用并固定失败的默认桩，并设置
+  `RFFMPEG_UNIT_PROFILE=1`；`pkg/worker` 的共用测试夹具在该标记下给输入时长探测
+  装上固定 `ffprobe`、给 GPU 指标采样（含作业收尾的隐式心跳）装上固定
+  `nvidia-smi`，采样在 NVIDIA 分支即返回，不解析宿主工具也不读
+  `/sys/class/drm`；超时专测再用 `intel_gpu_top` 桩隔离回退。能力探测同样不碰宿主：
+  `pkg/worker/capabilities` 的用例通过 `GPUDetector` 注入固定设备列表，`cmd/worker`
+  的 `detectCapabilities` 接受显式 GPU 源（生产路径仍传 `gpu.NewDetector()`），测试
+  传固定空列表。其余用例若意外落到默认桩，门禁以 2 退出并打印调用参数——即使
+  `go test` 本身为绿。
+- **隔离验证**：`RFFMPEG_UNIT_PROFILE=1 strace -f -e trace=execve,openat go test
+  -skip "$(paste -sd'|' scripts/unit-profile-skip.txt ...)" ./cmd/worker
+  ./pkg/worker/capabilities ./pkg/worker/gpu` 与全 profile 的同一 `strace` 运行中，
+  宿主 `/dev/dri`、`/dev/nvidia*`、`/sys/class/drm` 的打开次数均为 0，`nvidia-smi`
+  只执行夹具目录下的替身。
+- **分母**：一次 `-coverpkg=./...` 运行插桩全模块；跳过用例只减少命中，不删除
+  语句，零命中的生产语句仍计入。除此之外无手工排除：`_test.go` 由 Go 工具链排除，
+  第三方依赖不在 `./...` 内，生成代码 `pkg/ffmpegopts/muxers_gen.go` 与测试支撑包
+  `pkg/server/db/dbtest` 计入。
+- **裁决**：用原始语句数比较（`covered*100 >= floor*total`），不用 `%.2f` 舍入值；
+  `COVERAGE_MIN` 覆盖阈值（默认 80），非数字直接拒绝。`--compare COVERED TOTAL`
+  用同一比较复现边界：恰好 80% 通过；显示为 `80.00%` 但原始比例不足时失败。
+- **报告**：profile 固定写 `coverage.out`，`make test-coverage` 用同一个 `$(GO)`
+  读取该文件并渲染 HTML，不会渲染上一次运行的旧 profile。
+- **基线**（迁移①合入后 `ffb2828`，同一夹具/名单/工具链/命令；基线代码不含本单新增
+  单测，按同一隔离规则重测）：12828/16832 = 76.21%，低于门槛。
+- **整改后**（同一夹具/名单/工具链/命令）：13771/16832 = 81.81%。分母为全模块
+  16832，零命中语句计入；比原 82% 低的部分来自能力探测改走注入后不再命中宿主分支，
+  以及并发分支（`wait.go`、`pushrelay.go`、`stdout_batcher.go`）的少量时序浮动。
 
 ## 3. 验收用例：旧项 → AC/C → 单测映射
 

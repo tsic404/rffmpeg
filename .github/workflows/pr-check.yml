@@ -9,8 +9,13 @@ on:
   # fork 分支推送时也运行（fork PR 的 checks 取自 base 仓库，bootstrap 前先在 fork 侧验证）
   push:
     branches: [master, main]
-  # 也允许手动触发
+  # 也允许手动触发；coverage_min 只用于复现覆盖率门禁的失败路径（默认 80）
   workflow_dispatch:
+    inputs:
+      coverage_min:
+        description: 'Coverage floor in percent (default 80)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -71,3 +76,32 @@ jobs:
       # === Build (验证可构建) ===
       - name: Build (Go)
         run: go build ./...
+
+  # Coverage gate: the frozen measurement is the unit-test profile in
+  # scripts/check-coverage.sh -- one -coverpkg=./... run over the whole
+  # module, with the integration/E2E cases listed in
+  # scripts/unit-profile-skip.txt skipped and ffmpeg/ffprobe replaced by
+  # failing stubs, so only isolated unit tests contribute hits. The gate
+  # compares raw statements, not the rounded percentage.
+  # No ffmpeg is installed here on purpose: the unit profile must not need
+  # it, and the poison stubs turn a drift back into integration into a hard
+  # failure instead of a silent extra hit. The `check` job above still runs
+  # the full suite, integration tests included, on the pinned toolchain.
+  coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache-dependency-path: go.sum
+
+      - name: Download deps
+        run: go mod download
+
+      - name: Coverage gate (>= 80% statements)
+        env:
+          COVERAGE_MIN: ${{ inputs.coverage_min || '80' }}
+        run: ./scripts/check-coverage.sh

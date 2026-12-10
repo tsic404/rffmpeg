@@ -93,7 +93,7 @@ func main() {
 
 	// Detect capabilities
 	ctx := context.Background()
-	caps, err := detectCapabilities(ctx, cfg)
+	caps, err := detectCapabilities(ctx, cfg, gpu.NewDetector())
 	if err != nil {
 		log.Printf("Warning: Capability detection failed: %v", err)
 		// Continue with empty capabilities
@@ -315,8 +315,10 @@ func applyCacheFlagOverrides(fs *flag.FlagSet, cacheEnabled *bool, cacheTTL *tim
 	return applied
 }
 
-// detectCapabilities performs capability detection based on configuration.
-func detectCapabilities(ctx context.Context, cfg *workerconfig.Config) (*protocol.WorkerCapabilities, error) {
+// detectCapabilities performs capability detection based on configuration and
+// the given GPU source. Tests pass a fixed device list so the wiring can be
+// exercised without probing the host's device nodes.
+func detectCapabilities(ctx context.Context, cfg *workerconfig.Config, gpus capabilities.GPUDetector) (*protocol.WorkerCapabilities, error) {
 	// Create FFmpeg probe
 	probe := worker.NewFFmpegProbe(cfg.FFmpegPath)
 
@@ -324,7 +326,7 @@ func detectCapabilities(ctx context.Context, cfg *workerconfig.Config) (*protoco
 	// encode probe: a hardware encoder is reported only for nodes it actually
 	// encoded on (C-144).
 	adapter := &ffmpegProbeAdapter{probe}
-	detector := capabilities.NewDetectorWithProbes(adapter, gpu.NewDetector(), adapter)
+	detector := capabilities.NewDetectorWithProbes(adapter, gpus, adapter)
 
 	// Convert config
 	capsCfg := &capabilities.Config{
