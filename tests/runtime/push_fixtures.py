@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Receivers and a stand-in ffmpeg for the push-connection acceptance cases.
+"""Receivers and a stand-in ffmpeg for the push-connection runtime scenarios.
 
-The cases in TC-security-16..18 judge the Worker's outbound connection policy:
-which destinations a push may reach, what the job's connection list records, and
+The scenarios judge the Worker's outbound connection policy: which
+destinations a push may reach, what the job's connection list records, and
 which address is tried next. The receivers below are real listeners on the
 judged addresses; they record what actually arrived. The `client` mode stands in
 for ffmpeg only where upstream ffmpeg cannot express the exchange the design

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Shared environment for the acceptance tests under tests/acceptance/.
+# Shared environment for the runtime-acceptance pass under tests/runtime/.
 #
-# Every TC script sources this file. It provides: binary build (if missing),
-# an isolated Server + Worker on a task-private port, readiness waits, and a
-# cleanup that kills only the PIDs it recorded (never bare process names — a
-# shared host may run other tasks' servers/workers).
+# A run script sources this file. It provides: binary build (if missing),
+# an isolated Server + Worker on a task-private port, readiness waits, media
+# helpers, and a cleanup that kills only the PIDs it recorded (never bare
+# process names — a shared host may run other tasks' servers/workers).
 #
 # Overridable via the environment:
 #   PORT                server port                (default 18999)
@@ -167,6 +167,72 @@ ffmpeg_pids_in() {
 		esac
 		[[ "$(readlink -f "$p/cwd" 2>/dev/null || true)" == "$job_dir" ]] || continue
 		printf '%s\n' "${p#/proc/}"
+	done
+}
+
+# job_ffmpeg_pids prints the ffmpeg PIDs running in the job's own workspace.
+# The workspace is $WORK_DIR/<jobID> (C-126), not $WORK_DIR itself: passing the
+# worker root makes ffmpeg_pids_in's exact-cwd match fail even while the job's
+# ffmpeg is alive, which would turn a process-leak check into a false pass.
+job_ffmpeg_pids() {
+	ffmpeg_pids_in "$WORK_DIR/$1"
+}
+
+# wait_job_ffmpeg_pids blocks until the job's ffmpeg process exists and prints
+# its PIDs, one per line. Use it to positively identify the target process
+# before judging whether a timeout or an interrupt removed it.
+wait_job_ffmpeg_pids() {
+	local job="$1"
+	local budget="${2:-30}"
+	local deadline=$((SECONDS + budget))
+	local pids
+	until pids="$(job_ffmpeg_pids "$job")" && [[ -n "$pids" ]]; do
+		((SECONDS < deadline)) ||
+			{ echo "job $job: no ffmpeg process in $WORK_DIR/$job within ${budget}s" >&2; return 1; }
+		sleep 0.2
+	done
+	printf '%s\n' "$pids"
+}
+
+# wait_job_ffmpeg_exit blocks until every recorded PID has exited, and fails
+# when one is still alive at the budget. Pass the exact PID list that
+# wait_job_ffmpeg_pids recorded, so a replacement process cannot mask a leak.
+wait_job_ffmpeg_exit() {
+	local job="$1"
+	local pids="$2"
+	local budget="${3:-15}"
+	local deadline=$((SECONDS + budget))
+	local pid alive
+	while :; do
+		alive=0
+		while IFS= read -r pid; do
+			[[ -n "$pid" ]] || continue
+			if kill -0 "$pid" 2>/dev/null; then
+				alive=1
+				break
+			fi
+		done <<<"$pids"
+		[[ $alive -eq 0 ]] && return 0
+		((SECONDS < deadline)) ||
+			{ echo "job $job: recorded ffmpeg PIDs still alive: $pids" >&2; return 1; }
+		sleep 0.2
+	done
+}
+
+# wait_job_ffmpeg_empty blocks until no ffmpeg runs in the job's workspace.
+# Unlike wait_job_ffmpeg_exit it rescans, so a replacement process started by
+# the same job after the first one exited is caught as well.
+wait_job_ffmpeg_empty() {
+	local job="$1"
+	local budget="${2:-15}"
+	local deadline=$((SECONDS + budget))
+	local pids
+	while :; do
+		pids="$(job_ffmpeg_pids "$job")"
+		[[ -z "$pids" ]] && return 0
+		((SECONDS < deadline)) ||
+			{ echo "job $job: ffmpeg still running in $WORK_DIR/$job: $pids" >&2; return 1; }
+		sleep 0.2
 	done
 }
 

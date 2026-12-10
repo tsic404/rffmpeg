@@ -67,9 +67,9 @@ func TestMiddleware_ExemptPath(t *testing.T) {
 // TestMiddleware_HealthEmptyCredentialField tests that the exemption is decided
 // by the field value, not by the field's presence: an Authorization field that
 // exists with an empty value carries no credential, so the health probe takes
-// the anonymous path with no client ID attached. The whitespace-only variant
-// parses to the same empty value on the wire and is exercised end-to-end by
-// tests/acceptance/TC-security-07.sh.
+// the anonymous path with no client ID attached. The wire-level judgement on
+// both probe paths, including whitespace-only fields, is asserted end to end in
+// pkg/server/handlers::TestHealthProbeCredentialOnWire__returnsAnonymousBodyForEmptyShapes.
 func TestMiddleware_HealthEmptyCredentialField(t *testing.T) {
 	var gotClientID string
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fake encoder for the ETA drift cases of TC-observability-03.
+# Fake encoder for the ETA drift profiles used by the progress runtime scenario.
 #
 # A real encode cannot be asked for a specific throughput profile: the rate
 # follows the content and the host, so a case meant to exercise a warm-up or a
@@ -44,9 +44,9 @@ fi
 # curves follow the UAT-17 captures' reported 5s medians (percent per second x
 # 300/100 = media seconds per wall second; the capture tables are in the
 # issue). The capture logs were scratch artifacts and are not in the repo, so
-# this table is a synthetic replay, not evidence: TC-observability-03 judges
+# this table is a synthetic replay, not evidence: the progress scenario judges
 # the same contract on the rows it produces, and the real 4K runs are covered
-# by the full/in-trim cases. warmup ramps to its peak at ~25s; dip falls to a
+# by the full/in-trim runs. warmup ramps to its peak at ~25s; dip falls to a
 # trough at ~40s and recovers above the level it started from.
 case "$profile" in
 warmup) table="5.19 5.70 5.55 7.05 7.20 7.41 6.36 6.96 6.90 7.59" ;;

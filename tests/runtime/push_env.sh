@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Shared harness for the push-connection acceptance cases (TC-security-16..18).
+# Shared harness for the push-connection runtime scenarios.
 #
-# The cases need an address set the Worker's address policy lets through
+# The scenarios need an address set the Worker's address policy lets through
 # (loopback and link-local are refused by C-128) and a resolution source under
-# the case's control (C-130/C-133: after the judgement hosts names are not
+# the run's control (C-130/C-133: after the judgement hosts names are
 # resolved again). Both are built inside a user+mount+network namespace: the
 # judged private addresses are added to loopback and a temporary /etc/hosts is
 # bind-mounted over the system path. No host state is touched.
 #
-# A case opts in by calling push_enter_namespace before sourcing this file's
-# siblings; the re-exec keeps RFFMPEG_BIN so the binaries are built once on the
-# host, where the network is available.
+# A run script opts in by calling push_enter_namespace before sourcing the
+# sibling env.sh; the re-exec keeps RFFMPEG_BIN so the binaries are built once
+# on the host, where the network is available.
 
 set -euo pipefail
 
