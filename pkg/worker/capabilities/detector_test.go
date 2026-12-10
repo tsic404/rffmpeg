@@ -48,7 +48,7 @@ func TestDetector_Detect(t *testing.T) {
 		},
 	}
 
-	d := NewDetector(probe)
+	d := NewDetectorWithGPUProbe(probe, fakeGPUDetector{})
 	caps, err := d.Detect(context.Background())
 	if err != nil {
 		t.Fatalf("Detect() failed: %v", err)
@@ -82,7 +82,7 @@ func TestDetector_DetectWithConfig(t *testing.T) {
 		},
 	}
 
-	d := NewDetector(probe)
+	d := NewDetectorWithGPUProbe(probe, fakeGPUDetector{})
 	cfg := &Config{
 		MaxConcurrent:    4,
 		EncoderPriority:  []string{"h264_nvenc", "libx264"},
@@ -419,7 +419,7 @@ func TestProbeResultClassification(t *testing.T) {
 // The returned capabilities should have P0/P1 fields explicitly initialized to empty strings,
 // not cause a nil pointer dereference.
 func TestDetector_Detect_NilProbe(t *testing.T) {
-	d := NewDetector(nil)
+	d := NewDetectorWithGPUProbe(nil, fakeGPUDetector{})
 	caps, err := d.Detect(context.Background())
 	if err != nil {
 		t.Fatalf("Detect() with nil probe failed: %v", err)
@@ -448,7 +448,7 @@ func TestDetector_Detect_ProbeError(t *testing.T) {
 		info: nil,
 		err:  context.DeadlineExceeded, // simulate probe failure
 	}
-	d := NewDetector(probe)
+	d := NewDetectorWithGPUProbe(probe, fakeGPUDetector{})
 	caps, err := d.Detect(context.Background())
 	if err != nil {
 		t.Fatalf("Detect() with probe error failed: %v", err)
@@ -497,7 +497,7 @@ func TestDetectorReport__carriesRawFFmpegCapabilityText(t *testing.T) {
 			Formats:  "File formats:\n DE mp4\n",
 		},
 	}
-	d := NewDetector(probe)
+	d := NewDetectorWithGPUProbe(probe, fakeGPUDetector{})
 	caps, err := d.Detect(context.Background())
 	if err != nil {
 		t.Fatalf("Detect() failed: %v", err)
