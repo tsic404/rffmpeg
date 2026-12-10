@@ -161,6 +161,7 @@ func TestSampleMetrics_NvidiaSmiHangDoesNotBlock(t *testing.T) {
 	}
 
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installFakeIntelGPUTop(t)
 
 	d := gpu.NewDetector()
 	done := make(chan struct{})

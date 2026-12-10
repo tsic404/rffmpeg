@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -34,7 +35,50 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "worker test harness: %v\n", err)
 		os.Exit(1)
 	}
-	os.Exit(m.Run())
+	cleanup, err := installUnitProfileFFprobe()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "worker test harness: %v\n", err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	cleanup()
+	os.Exit(code)
+}
+
+// unitProfileFFprobeJSON is the fixed answer the isolated coverage profile
+// gives to input-duration probes.
+const unitProfileFFprobeJSON = `{"format":{"duration":"12.5"},"streams":[]}`
+
+// installUnitProfileFFprobe puts a fixed ffprobe on PATH when
+// scripts/check-coverage.sh runs the isolated unit profile
+// (RFFMPEG_UNIT_PROFILE=1). Input-duration probes then never reach the real
+// tool, and the gate can treat any fall-through to its own failing stub as a
+// profile violation. The full suite runs without the variable and keeps
+// exercising the real binaries.
+func installUnitProfileFFprobe() (func(), error) {
+	if os.Getenv("RFFMPEG_UNIT_PROFILE") != "1" {
+		return func() {}, nil
+	}
+	dir, err := os.MkdirTemp("", "rffmpeg-unit-ffprobe-")
+	if err != nil {
+		return nil, fmt.Errorf("create unit-profile ffprobe dir: %w", err)
+	}
+	script := "#!/bin/sh\nprintf '%s' '" + unitProfileFFprobeJSON + "'\n"
+	if err := os.WriteFile(filepath.Join(dir, "ffprobe"), []byte(script), 0o755); err != nil {
+		os.RemoveAll(dir)
+		return nil, fmt.Errorf("write unit-profile ffprobe: %w", err)
+	}
+	previous := os.Getenv("PATH")
+	if err := os.Setenv("PATH", dir+string(os.PathListSeparator)+previous); err != nil {
+		os.RemoveAll(dir)
+		return nil, fmt.Errorf("prepend unit-profile ffprobe to PATH: %w", err)
+	}
+	return func() {
+		if err := os.Setenv("PATH", previous); err != nil {
+			fmt.Fprintf(os.Stderr, "worker test harness: restore PATH: %v\n", err)
+		}
+		os.RemoveAll(dir)
+	}, nil
 }
 
 // preflightFixtureInterpreter proves posixSh exists and executes a POSIX

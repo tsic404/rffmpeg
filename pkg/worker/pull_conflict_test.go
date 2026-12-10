@@ -390,6 +390,7 @@ func TestSendHeartbeat_EvictedSkipsReregistration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
+	installFakeNVIDIASMI(t)
 
 	w.sendHeartbeat()
 
