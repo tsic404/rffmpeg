@@ -103,5 +103,5 @@ jobs:
 
       - name: Coverage gate (>= 80% statements)
         env:
-          COVERAGE_MIN: ${{ inputs.coverage_min || '80' }}
+          COVERAGE_MIN: ${{ inputs.coverage_min || '99' }}
         run: ./scripts/check-coverage.sh
