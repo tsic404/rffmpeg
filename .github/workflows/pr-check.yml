@@ -9,8 +9,13 @@ on:
   # fork 分支推送时也运行（fork PR 的 checks 取自 base 仓库，bootstrap 前先在 fork 侧验证）
   push:
     branches: [master, main]
-  # 也允许手动触发
+  # 也允许手动触发；coverage_min 只用于复现覆盖率门禁的失败路径（默认 80）
   workflow_dispatch:
+    inputs:
+      coverage_min:
+        description: 'Coverage floor in percent (default 80)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -71,3 +76,48 @@ jobs:
       # === Build (验证可构建) ===
       - name: Build (Go)
         run: go build ./...
+
+  # Coverage gate: the frozen measurement is
+  #   go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./... \
+  #     && go tool cover -func=coverage.out
+  # and scripts/check-coverage.sh runs exactly that, prints the report and the
+  # covered/total statement counts, then fails below COVERAGE_MIN (default 80).
+  # It runs the same pinned toolchain as the check job because the tests that
+  # need ffmpeg/ffprobe skip without it and skipped tests still count against
+  # coverage. Keep this setup in sync with the check job above; the guards on
+  # both jobs fail loudly if the pins drift apart.
+  coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache-dependency-path: go.sum
+
+      - name: Install ffmpeg (>= 8)
+        run: |
+          curl -fsSL https://repo.jellyfin.org/files/ffmpeg/linux/8.x/8.1.2-4/amd64/jellyfin-ffmpeg_8.1.2-4_portable_linux64-gpl.tar.xz -o /tmp/ffmpeg.tar.xz
+          mkdir /tmp/ff && tar -xf /tmp/ffmpeg.tar.xz -C /tmp/ff
+          sudo mv /tmp/ff/ffmpeg /tmp/ff/ffprobe /usr/local/bin/
+
+      - name: Guard pinned toolchain
+        run: |
+          . /etc/os-release
+          if [ "$ID" != "ubuntu" ] || [ "$VERSION_ID" != "24.04" ]; then
+            echo "unexpected runner image: ${PRETTY_NAME:-unknown}"; exit 1
+          fi
+          ffmpeg -version | head -n1
+          ffmpeg -version | head -n1 | grep -q '^ffmpeg version 8\.1\.2' || {
+            echo "ffmpeg drifted from the pinned 8.1.2-4 portable build"; exit 1; }
+          ffprobe -version | head -n1
+
+      - name: Download deps
+        run: go mod download
+
+      - name: Coverage gate (>= 80% statements)
+        env:
+          COVERAGE_MIN: ${{ inputs.coverage_min || '80' }}
+        run: ./scripts/check-coverage.sh

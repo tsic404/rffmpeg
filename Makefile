@@ -76,9 +76,8 @@ test-race: ## Run all tests with the race detector (includes concurrency regress
 	@echo "Running race tests..."
 	$(GO) test -race ./...
 
-test-coverage: ## Run tests with coverage report
-	@echo "Running tests with coverage..."
-	$(GO) test -v -coverprofile=coverage.out ./...
+test-coverage: ## Run the frozen statement-coverage gate and write an HTML report
+	@./scripts/check-coverage.sh
 	$(GO) tool cover -html=coverage.out -o coverage.html
 	@echo "Coverage report generated: coverage.html"
 

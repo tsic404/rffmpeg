@@ -19,18 +19,18 @@ AC / TC 编号在该设计中冻结；本仓不重排、不改写，只在
 
 ## 2. Go 测试（`go test ./...`）
 
-30 个包、247 个 `*_test.go`，共 1700 个 `TestXxx`。下表按包给出文件数、
-用例数和外部依赖；除注明外均为进程内逻辑测试。
+30 个包、266 个 `*_test.go`，共 1940 个 `TestXxx`。下表按包给出文件数、
+用例数和外部依赖；除注明外均为进程内逻辑测试。覆盖率口径见 §2.2。
 
 | 包 | 测试文件 | Test 数 | 外部依赖 |
 |---|---:|---:|---|
-| `cmd/cli` | 6 | 112 | ffmpeg/ffprobe |
-| `cmd/server` | 5 | 6 | 无 |
-| `cmd/worker` | 1 | 15 | 无 |
+| `cmd/cli` | 9 | 124 | ffmpeg/ffprobe |
+| `cmd/server` | 7 | 23 | 无 |
+| `cmd/worker` | 2 | 23 | 无 |
 | `pkg/addrpolicy` | 1 | 6 | 无 |
 | `pkg/audit` | 3 | 34 | 无 |
 | `pkg/cli/args` | 4 | 30 | 无 |
-| `pkg/cli/client` | 21 | 99 | 无 |
+| `pkg/cli/client` | 23 | 125 | 无 |
 | `pkg/cli/config` | 1 | 8 | 无 |
 | `pkg/config` | 2 | 36 | 无 |
 | `pkg/encoder` | 10 | 181 | 无 |
@@ -38,21 +38,21 @@ AC / TC 编号在该设计中冻结；本仓不重排、不改写，只在
 | `pkg/ffmpegopts` | 3 | 9 | ffmpeg/ffprobe |
 | `pkg/jobargs` | 1 | 3 | 无 |
 | `pkg/pathutil` | 2 | 8 | 无 |
-| `pkg/protocol` | 1 | 10 | 无 |
+| `pkg/protocol` | 2 | 39 | 无 |
 | `pkg/server/accesslog` | 1 | 5 | 无 |
 | `pkg/server/auth` | 3 | 20 | 无 |
-| `pkg/server/db` | 20 | 132 | 无 |
-| `pkg/server/handlers` | 30 | 173 | 无 |
+| `pkg/server/db` | 21 | 163 | 无 |
+| `pkg/server/handlers` | 35 | 213 | 无 |
 | `pkg/server/ratelimit` | 2 | 8 | 无 |
 | `pkg/server/scheduler` | 11 | 50 | 无 |
 | `pkg/server/storage` | 3 | 28 | 无 |
 | `pkg/server/transport` | 1 | 8 | 无 |
 | `pkg/server/websocket` | 7 | 18 | 无 |
 | `pkg/server/workerhealth` | 13 | 73 | 无 |
-| `pkg/tls` | 1 | 7 | 无 |
+| `pkg/tls` | 4 | 64 | 无 |
 | `pkg/worker` | 77 | 460 | ffmpeg/ffprobe、POSIX sh、go 工具链、sudo/loop 设备（缺失时跳过） |
 | `pkg/worker/capabilities` | 1 | 23 | 无 |
-| `pkg/worker/gpu` | 4 | 32 | POSIX sh；`nvidia-smi` 存在与否改变分支 |
+| `pkg/worker/gpu` | 5 | 53 | POSIX sh；`nvidia-smi` 存在与否改变分支 |
 | `pkg/worker/workerconfig` | 1 | 27 | 无 |
 
 ### 2.1 会执行真实外部进程的 Go 测试文件
@@ -82,6 +82,32 @@ Ubuntu 24.04 + Jellyfin ffmpeg 8.1.2-4；缺工具时测试按自身 `Skip`
 其余 `pkg/worker` 测试使用 shell / Go 生成的 mock ffmpeg（例如
 `hw_codec_check_test.go`、`failure_matrix_e2e_test.go`、`streaming_mp4_e2e_test.go`），
 不需要真实媒体工具。
+
+
+### 2.2 单测覆盖率口径（冻结）
+
+父单要求每个实现仓单测覆盖率 ≥80%。本仓只有一条口径、一个入口，本地与 CI 共用：
+
+```bash
+./scripts/check-coverage.sh
+# 等价于
+go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
+go tool cover -func=coverage.out
+```
+
+- **口径**：全模块 Go 语句覆盖率。`-coverpkg=./...` 让所有包在同一次运行中统一
+  插桩，被其他包的测试命中的语句也计为已覆盖；分母是这次运行的全模块语句数，
+  不按包平均。分包 `go test -coverprofile` 每次覆盖同一个 profile 文件，总数取决
+  于执行顺序，不能用于门槛。
+- **门槛**：80%，可由 `COVERAGE_MIN` 覆盖；低于门槛时脚本以非零退出。
+  CI 的 `coverage` job（`.github/workflows/pr-check.yml`）执行同一脚本，并用
+  固定 Go/ffmpeg 版本，避免依赖 ffmpeg 的用例在缺工具时 Skip 而虚降覆盖率。
+- **排除项**：无手工排除，也不跨仓平均或四舍五入。`_test.go` 由 Go 工具链本身
+  排除；第三方依赖不在 `./...` 内；生成代码 `pkg/ffmpegopts/muxers_gen.go` 计入
+  分母（已被测试全覆盖，排除不改变结论）；测试支撑包 `pkg/server/db/dbtest`
+  同样计入。
+- **基线**（迁移①合入后 `ffb2828`）：13085/16832 = 77.74%。
+- **整改后**（同一命令）：13959/16832 = 82.93%。
 
 ## 3. 验收用例：旧项 → AC/C → 单测映射
 
