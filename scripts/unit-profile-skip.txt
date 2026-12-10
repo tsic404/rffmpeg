@@ -1,0 +1,79 @@
+# Tests excluded from the isolated unit-test coverage profile.
+#
+# `scripts/check-coverage.sh` skips these by name and runs the rest of the
+# suite with the real ffmpeg/ffprobe replaced by failing stubs, so the
+# coverage gate measures unit tests only. They still run, unchanged, in the
+# PR Check `check` job and in `go test ./...`; this list only separates the
+# integration/E2E evidence from the unit profile. Every name is verified to
+# still exist before the gate runs, so a rename fails the gate instead of
+# silently moving a test out of the profile.
+#
+# Group 1: real media tools. The test runs ffmpeg/ffprobe on generated or
+# real media, or parses their live output. These are the AC-34-style
+# integration witnesses from tests/README.md section 2.1.
+TestProcessJob_StreamingMp4RealFFmpeg
+TestProcessJob_DirectOutputHLSPublishesSegmentsAndPlaylist
+TestProcessJob_RealDiskFull
+TestProcessJob_ExitZeroWithRefusalLikeMetadataCompletes
+TestBuildArgsOverwriteSemantics
+TestProcessProbeJob_DirectPathProbesLocally
+TestRTSPSKeepsMediaOnJudgedConnection
+TestProcessJob_RedispatchRemovesStaleOutputBeforeExecution
+TestProcessJob_RedispatchNeverOverwritePreservesOutput
+TestProcessJob_RedispatchConflictFlagsPreserveOutput
+TestProcessJob_RedispatchRemovalFailureReportsInfraFailure
+TestExecuteWithRetry_StdoutOutputSkipsFileValidation
+TestFFmpegProbe__reportsVersionEncodersAndDecoders
+TestConsensusWithNativeFFmpeg
+TestCapabilityQuery_LocalFallbackOptIn
+TestCapabilityQuery_LocalFallbackJSON
+TestRunLocalFfmpegInfo_Buildconf
+TestRunLocalFfmpegInfo_Layouts
+TestRunLocalFfmpegInfo_Protocols
+TestRunLocalFfmpegInfo_SampleFmts
+TestRunLocalFfmpegInfo_Bsfs
+TestRunLocalFfmpegInfo_Colors
+TestRunLocalFfmpegPassthrough_Protocols
+TestOutputFormat_EncodersVsFfmpeg
+TestOutputFormat_DecodersVsFfmpeg
+TestOutputFormat_HwaccelsVsFfmpeg
+TestOutputFormat_FiltersVsFfmpeg
+TestBuildconf__printsConfigurationLines
+TestParseFFmpegEncoderLines_RealFfmpegOutput
+TestRunLocalFfmpegOutput_Encoders
+TestRunLocalFfmpegOutput_Hwaccels
+TestParseFFmpegNameList_RealHwaccelsOutput
+TestParseFFmpegNameList_RealFiltersOutput
+TestParseFFmpegNameList_RealPixFmtsOutput
+TestParseFFmpegNameList_RealFormatsOutput
+# Group 2: real ffprobe on worker inputs. These cases exercise processJob and
+# check the probe wiring, not the probe itself: under the isolated profile the
+# package harness installs a fixed ffprobe (RFFMPEG_UNIT_PROFILE), so they stay
+# in the unit profile. The entries below remain excluded because they assert
+# probe caching/counters on real media results.
+TestCache__secondRunHitsWithoutRedownload
+TestCacheEntry__expiredAfterTTLAndReexecuted
+TestDifferentJobs__cacheUnderDistinctKeys
+TestReorderedFlags__produceDistinctCacheKeys
+TestAutoHWJob__cachesUnderRewrittenEncoderKey
+TestCacheHit_OverwritePolicyDegradesToMiss
+TestCacheHitStreamsStderrNotice
+TestCacheHitMkdirAllFailureDoesNotLeakBatcher
+# Group 3: external binaries and host hardware. `go run`/`go build` helpers,
+# sudo/loop devices, the real /sys and /proc trees, GPU device nodes and the
+# kernel scheduling priority.
+TestExecuteWithRetry_StaleOutputFromFailedAttemptDoesNotFoolNextAttempt
+TestExecutor_PdeathsigKillsChildOnParentDeath
+TestExecutor_LowersFFmpegPriority
+TestRTSPSUDPBuildMediaEvidenceBecomesDerivedServerFlows
+TestRTSPSUDPBuildWithoutEvidenceFailsInsteadOfSilentlyCompleting
+TestRTSPSUDPFlowSentThenFailedIsFFmpegErrorWithoutRedelivery
+TestRTSPSUDPAllFlowsFailedIsFFmpegError
+TestTLSHalfHandshakeFallsBackToSecondJudgedAddress
+TestSampleAMDMetrics_RealSysfsSmoke
+TestSampleMetrics_AllAbsentReturnsInvalid
+TestDetect
+TestDetector_DetectGPUDevices
+TestDetector_detectLinux
+TestDetector_detectVAAPI
+TestDetector_detectNVIDIA
