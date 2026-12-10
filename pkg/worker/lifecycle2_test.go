@@ -142,15 +142,13 @@ func TestDownloadInput_LimitReaderCapsResponse(t *testing.T) {
 	}
 }
 
-// TestSampleMetrics_NvidiaSmiHangDoesNotBlock verifies acceptance criterion
+// TestSampleMetricsNvidiaSmiHang__DoesNotBlock verifies acceptance criterion
 // 5b: when nvidia-smi hangs, SampleMetrics returns promptly instead of
-// blocking the heartbeat loop.
-func TestSampleMetrics_NvidiaSmiHangDoesNotBlock(t *testing.T) {
+// blocking the heartbeat loop. The hanging stub shadows any host binary, and
+// the Intel stub keeps the fallback off the host's amdgpu sysfs.
+func TestSampleMetricsNvidiaSmiHang__DoesNotBlock(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("sh not installed")
-	}
-	if _, err := exec.LookPath("nvidia-smi"); err == nil {
-		t.Skip("real nvidia-smi installed — would shadow the fake hanging one")
 	}
 
 	dir := t.TempDir()
@@ -161,6 +159,7 @@ func TestSampleMetrics_NvidiaSmiHangDoesNotBlock(t *testing.T) {
 	}
 
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installFakeIntelGPUTop(t)
 
 	d := gpu.NewDetector()
 	done := make(chan struct{})
