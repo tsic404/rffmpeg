@@ -38,3 +38,6 @@ data/
 
 # Compiled server binary
 /server
+
+# Local demo credential
+.demo-token
