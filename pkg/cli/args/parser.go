@@ -33,6 +33,38 @@ func takesValue(arg string) bool {
 	return !ffmpegopts.IsBoolean(arg)
 }
 
+// isBooleanOption reports whether tok is a known native option that takes no
+// value. Negative numbers and stream specifiers stay values ("-map -1",
+// "-ss -10"), so only names the arity table marks boolean count.
+func isBooleanOption(tok string) bool {
+	if len(tok) < 2 || tok[0] != '-' || tok == "-" || tok == "--" {
+		return false
+	}
+	if strings.IndexByte(tok, '=') >= 0 {
+		return false
+	}
+	return ffmpegopts.IsBoolean(tok)
+}
+
+// isCodecSelector reports whether arg selects an encoder or decoder: "-c",
+// "-codec", "-vcodec", "-acodec", "-scodec", "-dcodec", with an optional
+// stream specifier ("-c:v", "-codec:a:1"). Only these options report a
+// following switch as a missing value: the CLI interprets their value as an
+// encoder name, which never starts with "-". Every other value is opaque and
+// passes through (C-7/C-17), so "-vstats_file -stats" is a legal relative
+// filename and "-fflags -bitexact" a legal flag list.
+func isCodecSelector(arg string) bool {
+	name := strings.TrimPrefix(arg, "-")
+	if idx := strings.IndexByte(name, ':'); idx != -1 {
+		name = name[:idx]
+	}
+	switch name {
+	case "c", "codec", "vcodec", "acodec", "scodec", "dcodec":
+		return true
+	}
+	return false
+}
+
 // ParseResult contains parsed ffmpeg arguments
 type ParseResult struct {
 	InputFiles      []string
@@ -117,7 +149,9 @@ func (p *Parser) Parse(args []string) (*ParseResult, error) {
 
 		case !afterSeparator && strings.HasPrefix(arg, "-") && arg != "-":
 			if takesValue(arg) {
-				if i+1 >= len(args) {
+				// Only a codec selector reports a following switch as a
+				// missing value; other options take opaque values (C-7/C-17).
+				if i+1 >= len(args) || (isCodecSelector(arg) && isBooleanOption(args[i+1])) {
 					return nil, fmt.Errorf("option %s requires a value", arg)
 				}
 				allArgs = append(allArgs, arg, args[i+1])

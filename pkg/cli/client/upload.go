@@ -231,41 +231,84 @@ func (c *Client) UploadFileChunked(filePath string, chunkSize int64) (string, er
 		}
 	}
 
-	completeReq := protocol.ChunkUploadCompleteRequest{
+	return c.completeChunkedUpload(uploadID, fileChecksum, fileInfo.Size())
+}
+
+// uploadHTTPClient builds the client for the completion request. Tests
+// substitute it to observe the budget that call site computes.
+var uploadHTTPClient = func(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout}
+}
+
+// completeChunkedUpload posts the completion request for an assembled session.
+//
+// The server copies and hashes the whole file before it answers, so the budget
+// scales with fileSize; the shared control-plane client's DefaultTimeout is
+// sized for small JSON round trips, and a >100 MiB assembly can outrun it on a
+// busy host. The server stores the session's file id before writing the
+// response, so an answer lost in transit does not mean a failed upload: one
+// resend of the same upload id and checksum returns that id (C-41). A business
+// rejection (non-200) is final and is never resent.
+func (c *Client) completeChunkedUpload(uploadID, checksum string, fileSize int64) (string, error) {
+	completeBody, err := json.Marshal(protocol.ChunkUploadCompleteRequest{
 		UploadID: uploadID,
-		Checksum: fileChecksum,
-	}
-	completeBody, err := json.Marshal(completeReq)
+		Checksum: checksum,
+	})
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal complete request: %w", err)
 	}
 
-	req, err = http.NewRequest("POST", c.serverURL+"/api/v1/upload/complete", bytes.NewReader(completeBody))
-	if err != nil {
-		return "", fmt.Errorf("failed to create complete request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	c.setAuthHeader(req)
-
-	resp, err = c.http.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("complete request failed: %w", err)
-	}
-	defer DrainAndClose(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		if errResp, ok := parseErrorResponse(resp.Body); ok {
-			return "", fmt.Errorf("complete failed: %s", errResp.Message)
+	completeClient := uploadHTTPClient(calculateTransferTimeout(fileSize))
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequest("POST", c.serverURL+"/api/v1/upload/complete", bytes.NewReader(completeBody))
+		if err != nil {
+			return "", fmt.Errorf("failed to create complete request: %w", err)
 		}
-		return "", fmt.Errorf("complete failed with status %d", resp.StatusCode)
-	}
+		req.Header.Set("Content-Type", "application/json")
+		c.setAuthHeader(req)
 
-	var completeResp protocol.ChunkUploadCompleteResponse
-	if err := json.NewDecoder(resp.Body).Decode(&completeResp); err != nil {
-		return "", fmt.Errorf("failed to decode complete response: %w", err)
-	}
+		resp, err := completeClient.Do(req)
+		if err != nil {
+			// Bare EOF is how a connection that dies before the response
+			// headers surfaces; the request may still have completed the
+			// upload, so the same resend is warranted.
+			if attempt == 0 && uploadOutcomeUnknown(err) {
+				continue
+			}
+			return "", fmt.Errorf("complete request failed: %w", err)
+		}
 
-	return completeResp.FileID, nil
+		if resp.StatusCode != http.StatusOK {
+			errResp, parsed := parseErrorResponse(resp.Body)
+			DrainAndClose(resp.Body)
+			if parsed {
+				return "", fmt.Errorf("complete failed: %s", errResp.Message)
+			}
+			return "", fmt.Errorf("complete failed with status %d", resp.StatusCode)
+		}
+
+		var completeResp protocol.ChunkUploadCompleteResponse
+		decodeErr := json.NewDecoder(resp.Body).Decode(&completeResp)
+		DrainAndClose(resp.Body)
+		if decodeErr == nil {
+			return completeResp.FileID, nil
+		}
+		// The headers arrived but the body did not: a timeout, reset, or
+		// truncated JSON. The file id is already stored server-side, so the
+		// resend returns it instead of assembling again.
+		if attempt == 0 && uploadOutcomeUnknown(decodeErr) {
+			continue
+		}
+		return "", fmt.Errorf("failed to decode complete response: %w", decodeErr)
+	}
+}
+
+// uploadOutcomeUnknown reports whether err leaves the upload's outcome
+// unknowable: a timeout, a reset connection, or the response ending before the
+// complete body (bare or truncated EOF). Server-authored rejections never
+// reach this check; a non-200 response is returned before it.
+func uploadOutcomeUnknown(err error) bool {
+	return isRetryableError(err) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // uploadChunkWithRetry uploads a single chunk with exponential backoff retry
@@ -382,7 +425,7 @@ func (c *Client) uploadSingleChunk(file *os.File, uploadID string, chunkIndex in
 	req.ContentLength = contentLength
 	c.setAuthHeader(req)
 
-	timeout := calculateChunkTimeout(currentChunkSize)
+	timeout := calculateTransferTimeout(currentChunkSize)
 	client := &http.Client{Timeout: timeout}
 
 	resp, err := client.Do(req)
@@ -443,13 +486,17 @@ func calculateChunkMultipartSize(boundary string, chunkSize int64, checksum stri
 		int64(len(checksumHeader)+len(checksumValue)+len(epilogue))
 }
 
-// calculateChunkTimeout calculates timeout based on chunk size
-func calculateChunkTimeout(chunkSize int64) time.Duration {
+// calculateTransferTimeout returns the client-side budget for a single upload
+// request that moves size bytes: a base allowance for request setup plus one
+// second per 3 MiB, capped at UploadTimeout. Chunk uploads and the completion
+// request share it, because the completion's server work (copy + hash of the
+// assembled file) scales with the bytes it is given.
+func calculateTransferTimeout(size int64) time.Duration {
 
 	baseTimeout := 30 * time.Second
 	mbPerSec := int64(3 * 1024 * 1024)
 
-	timeout := baseTimeout + time.Duration(chunkSize/mbPerSec)*time.Second
+	timeout := baseTimeout + time.Duration(size/mbPerSec)*time.Second
 	if timeout > UploadTimeout {
 		timeout = UploadTimeout
 	}
