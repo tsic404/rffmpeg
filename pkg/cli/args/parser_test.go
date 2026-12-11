@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -174,14 +175,18 @@ func TestParseBasicInput(t *testing.T) {
 	}
 }
 
-// TestParseMissingValue pins the fix: a value-taking option that
-// finds no value must report "requires a value" instead of a misleading
-// "no input/output file specified".
+// TestParseMissingValue pins the fix: a value-taking option that finds no
+// value must report "requires a value" instead of a misleading "no
+// input/output file specified". A following boolean option is not a value:
+// "-c:v -y" must report the missing encoder rather than submit "-y" as its
+// name for the worker to reject.
 func TestParseMissingValue(t *testing.T) {
 	p := NewParser()
 	cases := [][]string{
 		{"-c:v"},
 		{"-i", "input.mp4", "-c:v"},
+		{"-i", "input.mp4", "-c:v", "-y", "output.mp4"},
+		{"-i", "input.mp4", "-vcodec", "-n", "output.mp4"},
 	}
 	for _, args := range cases {
 		_, err := p.Parse(args)
@@ -225,6 +230,54 @@ func TestParseNegativeOptionValue(t *testing.T) {
 		if !found {
 			t.Errorf("Parse(%v): AllArgs = %v, want %s %s preserved", args, result.AllArgs, opt, val)
 		}
+	}
+}
+
+// TestParseUninterpretedValuePreserved pins that options whose value the CLI
+// does not interpret keep a switch-looking token verbatim: "-vstats_file
+// -stats" names a relative stats file and "-fflags -bitexact" clears a muxer
+// flag. Only codec selectors report such a token as a missing value.
+func TestParseUninterpretedValuePreserved(t *testing.T) {
+	p := NewParser()
+	cases := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{
+			name: "-fflags takes a negative flag value",
+			args: []string{"-i", "input.mp4", "-c:v", "libx264", "-fflags", "-bitexact", "output.mp4"},
+			want: []string{"-i", "<INPUT_FILE>", "-c:v", "libx264", "-fflags", "-bitexact"},
+		},
+		{
+			name: "-movflags takes a negative flag value",
+			args: []string{"-i", "input.mp4", "-movflags", "-faststart", "output.mp4"},
+			want: []string{"-i", "<INPUT_FILE>", "-movflags", "-faststart"},
+		},
+		{
+			name: "-flags with a stream specifier takes a negative flag value",
+			args: []string{"-i", "input.mp4", "-flags:v", "-bitexact", "output.mp4"},
+			want: []string{"-i", "<INPUT_FILE>", "-flags:v", "-bitexact"},
+		},
+		{
+			name: "-vstats_file takes a switch-looking filename",
+			args: []string{"-i", "input.mp4", "-vstats_file", "-stats", "output.mp4"},
+			want: []string{"-i", "<INPUT_FILE>", "-vstats_file", "-stats"},
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := p.Parse(tt.args)
+			if err != nil {
+				t.Fatalf("Parse(%v): error = %v, want success", tt.args, err)
+			}
+			if result.OutputFile != "output.mp4" {
+				t.Errorf("OutputFile = %q, want %q", result.OutputFile, "output.mp4")
+			}
+			if !slices.Equal(result.AllArgs, tt.want) {
+				t.Errorf("AllArgs = %v, want %v", result.AllArgs, tt.want)
+			}
+		})
 	}
 }
 
