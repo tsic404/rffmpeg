@@ -36,7 +36,7 @@ AC / TC 编号在该设计中冻结；本仓不重排、不改写，TC 编号只
 | `pkg/encoder` | 10 | 181 | 无 |
 | `pkg/encoder/rewrite` | 11 | 79 | 无 |
 | `pkg/ffmpegopts` | 3 | 9 | ffmpeg/ffprobe |
-| `pkg/jobargs` | 1 | 3 | 无 |
+| `pkg/jobargs` | 1 | 4 | 无 |
 | `pkg/pathutil` | 2 | 8 | 无 |
 | `pkg/protocol` | 2 | 39 | 无 |
 | `pkg/server/accesslog` | 1 | 5 | 无 |
@@ -181,7 +181,7 @@ ffmpeg/ffprobe、真实媒体、宿主硬件或编译型辅助二进制的用例
 | TC-transcode-04 | AC-07 | 保留运行验收 | `pkg/cli/args/parser_test.go::TestParseAllArgsPreserved`<br>`pkg/encoder/translator_integration_test.go::TestHEVCTranslation__mapsCRFPresetAndProfile`<br>`pkg/worker/rewrite_adapter_test.go::TestRewriteAdapter_ParseEncoderParamsFromArgs` | 编码器与质量选项按请求生效需真实编码 |
 | TC-transcode-05 | AC-08 | 保留运行验收 | `pkg/cli/args/parser_test.go::TestParseNegativeOptionValue`<br>`pkg/worker/progress_parser_test.go::TestParseSeekWindow` | `-ss`/`-t` 输出时长 3s±0.1s 需真实裁剪 |
 | TC-transcode-06 | AC-07 | 保留运行验收 | `pkg/encoder/rewrite/videoencoder_test.go::TestHasNoVideoOutput`<br>`pkg/encoder/rewrite/outputformat_test.go::TestEngineContainerTarget`<br>`pkg/worker/rewrite_adapter_test.go::TestRewriteAdapter_RewriteArgs` | 音频输出可播放需真实媒体 |
-| TC-transcode-07 | AC-09、F2 | 保留运行验收 | `pkg/cli/args/parser_test.go::TestParsePrivateOptionNamesStayInArgs`<br>`pkg/cli/args/parser_test.go::TestParseRejectsMultipleOutputs`<br>`cmd/cli/parseargs_test.go::TestParseArgs_FormerPrivateOptionsPassThrough` | 保留运行验收：让 ffmpeg 按未知选项失败，并核对 banner 与 token 旁证 |
+| TC-transcode-07 | AC-09、F2 | 保留运行验收 | `pkg/cli/args/parser_test.go::TestParsePrivateOptionNamesStayInArgs`<br>`pkg/cli/args/parser_test.go::TestParseRejectsMultipleOutputs`<br>`cmd/cli/parseargs_test.go::TestParseArgs_FormerPrivateOptionsPassThrough`<br>`pkg/jobargs/jobargs_test.go::TestDoubleDashToken__doesNotConsumeFollowingOption` | 保留运行验收：让 ffmpeg 按未知选项失败，并核对 banner 与 token 旁证 |
 | TC-transcode-08 | AC-10 | 保留运行验收 | `pkg/cli/args/parser_test.go::TestParseSpecialCharacterArgs__preserveEveryTokenVerbatim` | 参数向量完整传递由单测承载；保留运行验收：真实产物可播放 |
 | TC-transcode-09 | AC-52、AC-04 | 保留运行验收 | `cmd/cli/parseargs_test.go::TestParseArgs_CapabilityNames`<br>`cmd/cli/main_test.go::TestRun_QuietSuppressesBannerOnRateLimit` | Go 集成旁证：`pkg/ffmpegopts/consensus_test.go::TestConsensusWithNativeFFmpeg`（真实 ffmpeg 选项面）。保留运行验收：同参数产物与原生一致 |
 | TC-transcode-10 | AC-54 | 等价单测 | `cmd/cli/main_test.go::TestRunResume_DownloadsCompletedJob`<br>`cmd/cli/main_test.go::TestRunResume_WaitsForRunningJob`<br>`cmd/cli/main_test.go::TestRunResume_OverwriteRefusalPrecedesWait`<br>`cmd/cli/main_test.go::TestEnforceOverwritePolicy`<br>`cmd/cli/parseargs_test.go::TestParseArgs_JobIDFromEnvironmentOnly` | rc=2 期限分支见 `cmd/cli/main_test.go::TestRunResume_GiveUpDetaches`；job id 只从环境变量进入，配置层无该字段、不触发附着 |
