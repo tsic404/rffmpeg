@@ -116,6 +116,38 @@ func TestCheckSubmission(t *testing.T) {
 	}
 }
 
+// TestDoubleDashToken__doesNotConsumeFollowingOption pins AC-09 / F2 at this
+// layer: the CLI keeps an unknown double-dash token verbatim in the job
+// arguments, so the judgement here must leave its neighbour alone. A
+// "--quiet" that consumed "-i" would turn the input placeholder into a stray
+// token and reject the submission before a job exists.
+func TestDoubleDashToken__doesNotConsumeFollowingOption(t *testing.T) {
+	workspace := t.TempDir()
+	inputPath := filepath.Join(workspace, "input-0")
+	if err := os.WriteFile(inputPath, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--quiet", "-i", InputPlaceholder, "out.mp4"}
+	policies := map[string]Policy{
+		"submission": {InputCount: 1},
+		"execution":  {InputCount: 1, InputPaths: []string{inputPath}, Workspace: workspace},
+	}
+	for name, p := range policies {
+		t.Run(name, func(t *testing.T) {
+			if v := Check(args, p); v != nil {
+				t.Fatalf("Check(%v) = %v, want nil: an unknown double-dash token must not consume the next token", args, v)
+			}
+		})
+	}
+
+	// A single-dash name keeps the arity table's answer, exactly as the CLI
+	// parser reads it: unknown names take a value, so "-quiet" swallows "-i"
+	// and leaves the placeholder outside an input position.
+	if v := Check([]string{"-quiet", "-i", InputPlaceholder, "out.mp4"}, policies["submission"]); v == nil {
+		t.Fatal("Check(-quiet -i <INPUT_FILE> out.mp4) = nil, want the placeholder violation a single-dash name still produces")
+	}
+}
+
 func TestCheckExecution(t *testing.T) {
 	workspace := t.TempDir()
 	inputPath := filepath.Join(workspace, "input-0")

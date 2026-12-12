@@ -324,7 +324,7 @@ func Check(args []string, p Policy) *Violation {
 		if reason := localPathReason(arg, p); reason != "" {
 			return &Violation{Arg: arg, Reason: reason}
 		}
-		if !hasInlineValue && !ffmpegopts.IsBoolean(arg) && i+1 < len(args) {
+		if !hasInlineValue && optionTakesValue(arg) && i+1 < len(args) {
 			value := args[i+1]
 			if strings.Contains(value, InputPlaceholder) {
 				return &Violation{
@@ -349,6 +349,22 @@ func Check(args []string, p Policy) *Violation {
 		}
 	}
 	return nil
+}
+
+// optionTakesValue reports whether an option token consumes the following
+// token as its value.
+//
+// A double-dash token is not a native ffmpeg option name (only the bare "--"
+// separator is), so it never consumes its neighbour: with "--quiet -i
+// <INPUT_FILE>" the "-i" stays an option, exactly as the CLI parser reads it.
+// Judging such a token as value-taking would swallow the "-i" and turn the
+// input placeholder into a stray token. Single-dash names keep the arity
+// table's answer.
+func optionTakesValue(arg string) bool {
+	if strings.HasPrefix(arg, "--") {
+		return false
+	}
+	return !ffmpegopts.IsBoolean(arg)
 }
 
 // optionName returns the option name without the leading dash and without a
