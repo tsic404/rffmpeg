@@ -308,6 +308,31 @@ func TestCurrentDirOwnerMismatch(t *testing.T) {
 	}
 }
 
+func TestApplyFileLayerReadsVerifiedOpenFile(t *testing.T) {
+	dir := t.TempDir()
+	path := writeLayer(t, dir, "rffmpeg.json", `{"server_url":"http://verified"}`, 0o600)
+	replacement := writeLayer(t, dir, "replacement.json", `{"server_url":"http://swapped"}`, 0o600)
+
+	cfg := &Config{ServerURL: DefaultServerURL, ServerURLSource: ServerURLSourceDefault}
+	checked := false
+	err := applyFileLayer(cfg, path, ServerURLSourceCWD, func(f *os.File) (bool, string) {
+		checked = true
+		if err := os.Rename(replacement, path); err != nil {
+			t.Fatalf("swap config after verification: %v", err)
+		}
+		return true, ""
+	})
+	if err != nil {
+		t.Fatalf("applyFileLayer: %v", err)
+	}
+	if !checked {
+		t.Fatal("check callback was not invoked")
+	}
+	if cfg.ServerURL != "http://verified" {
+		t.Fatalf("ServerURL = %q, want the verified file's value, not the path replacement", cfg.ServerURL)
+	}
+}
+
 // mustStat is a helper for the owner-check fixture.
 func mustStat(t *testing.T, path string) os.FileInfo {
 	t.Helper()

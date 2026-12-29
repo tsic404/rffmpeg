@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -28,7 +29,7 @@ const (
 
 	// CurrentDirConfigPath is the current-directory config layer. It is the
 	// only file layer whose contents depend on where the CLI runs, so it is
-	// adopted only when its provenance checks out (see checkCurrentDirConfig).
+	// adopted only when its provenance checks out (see checkCurrentDirFile).
 	CurrentDirConfigPath = "./" + ConfigFileName
 
 	// SystemConfigPath is the system config directory layer.
@@ -224,7 +225,7 @@ func load(paths Paths) (*Config, error) {
 	if err := applyFileLayer(cfg, paths.Home, ServerURLSourceHome, nil); err != nil {
 		return nil, err
 	}
-	if err := applyFileLayer(cfg, paths.CurrentDir, ServerURLSourceCWD, checkCurrentDirConfig); err != nil {
+	if err := applyFileLayer(cfg, paths.CurrentDir, ServerURLSourceCWD, checkCurrentDirFile); err != nil {
 		return nil, err
 	}
 	if err := applyEnv(cfg); err != nil {
@@ -246,14 +247,46 @@ func homeConfigPath() string {
 }
 
 // applyFileLayer merges one config file over cfg. A missing file is an absent
-// layer. check, when set, decides whether the layer may be adopted at all; its
-// skip reason is reported as a warning that quiet mode never suppresses.
-func applyFileLayer(cfg *Config, path string, source ServerURLSource, check func(string) (bool, string)) error {
+// layer. check, when set, decides whether the opened file may be adopted at
+// all; its skip reason is reported as a warning that quiet mode never
+// suppresses. Verification and reading share one descriptor so a path swap
+// between check and read cannot bypass the provenance rules.
+func applyFileLayer(cfg *Config, path string, source ServerURLSource, check func(*os.File) (bool, string)) error {
 	if path == "" {
 		return nil
 	}
+	f, err := openConfigFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// A dangling symlink is a skipped layer with a warning; a missing
+			// path is simply absent.
+			if check != nil {
+				if _, lerr := os.Lstat(path); lerr == nil {
+					fmt.Fprintf(os.Stderr, "Warning: ignoring config file %s: %s\n", path, reasonNotRegularFile)
+				}
+			}
+			return nil
+		}
+		if check != nil {
+			if errors.Is(err, fs.ErrPermission) {
+				if fi, serr := os.Stat(path); serr == nil {
+					if ok, reason := checkCurrentDirInfo(fi); ok {
+						return fmt.Errorf("%s: %w", path, err)
+					} else if reason != "" {
+						fmt.Fprintf(os.Stderr, "Warning: ignoring config file %s: %s\n", path, reason)
+					}
+					return nil
+				}
+			}
+			fmt.Fprintf(os.Stderr, "Warning: ignoring config file %s: %s\n", path, reasonNotRegularFile)
+			return nil
+		}
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	defer f.Close()
+
 	if check != nil {
-		ok, reason := check(path)
+		ok, reason := check(f)
 		if !ok {
 			if reason != "" {
 				fmt.Fprintf(os.Stderr, "Warning: ignoring config file %s: %s\n", path, reason)
@@ -261,11 +294,8 @@ func applyFileLayer(cfg *Config, path string, source ServerURLSource, check func
 			return nil
 		}
 	}
-	data, err := os.ReadFile(path)
+	data, err := io.ReadAll(f)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
 		return fmt.Errorf("%s: %w", path, err)
 	}
 	var layer fileConfig
@@ -437,20 +467,20 @@ func normalizeInfoFormat(v string) (string, error) {
 // by another user without root, so they swap the running user instead.
 var currentEUID = effectiveUID
 
-// checkCurrentDirConfig decides whether the current-directory layer may be
-// adopted, judging a symlink by its resolved target. The conditions are
+// checkCurrentDirFile applies the provenance rules to the already-opened
+// descriptor, judging a symlink by its resolved target. The conditions are
 // evaluated in order — regular file, owner, permissions — and the first
-// failure is the reported reason. A missing file is an absent layer, not a
-// skipped one, and emits no warning.
-func checkCurrentDirConfig(path string) (bool, string) {
-	if _, err := os.Lstat(path); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return false, ""
-		}
+// failure is the reported reason.
+func checkCurrentDirFile(f *os.File) (bool, string) {
+	fi, err := f.Stat()
+	if err != nil {
 		return false, reasonNotRegularFile
 	}
-	fi, err := os.Stat(path)
-	if err != nil || !fi.Mode().IsRegular() {
+	return checkCurrentDirInfo(fi)
+}
+
+func checkCurrentDirInfo(fi os.FileInfo) (bool, string) {
+	if !fi.Mode().IsRegular() {
 		return false, reasonNotRegularFile
 	}
 	if uid, ok := fileOwnerUID(fi); ok && uid != currentEUID() {
