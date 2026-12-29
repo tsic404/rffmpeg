@@ -247,13 +247,12 @@ func (h *Hub) Broadcast(jobID string, message []byte) error {
 // bcastMu so concurrent broadcasts stay in order.
 func (h *Hub) BroadcastWSMessage(msg protocol.WSMessage) error {
 	if msg.Type != protocol.WSMsgHeartbeat {
-		// Restore a persisted counter before locking, when the first
-		// post-restart broadcast for this job arrives: LoadWSJobSeq does
+		// Restore a persisted counter before locking: LoadWSJobSeq does
 		// SQLite I/O and must never run under h.mu, which the Run loop's
-		// register/unregister/broadcast paths share. The locked re-check in
-		// ensureSeq resolves races with concurrent broadcasts for the same
-		// job (each may speculatively load here; only one result wins).
-		h.prefetchSeq(msg.JobID)
+		// register/unregister/broadcast paths share. Concurrent broadcasts
+		// for the same job may all load; ensureSeq's locked re-check lets
+		// exactly one injection win, so this is at worst a redundant read.
+		h.ensureSeq(msg.JobID)
 
 		// bcastMu spans the seq increment and the channel send so that
 		// concurrent broadcasts for the same job are enqueued in seq order.
@@ -261,7 +260,6 @@ func (h *Hub) BroadcastWSMessage(msg protocol.WSMessage) error {
 		// deadlock with it.
 		h.bcastMu.Lock()
 		h.mu.Lock()
-		h.ensureSeq(msg.JobID)
 		// A terminal-status broadcast must NOT delete the counter here:
 		// BroadcastComplete immediately follows BroadcastStatus(completed/
 		// failed/...) in the handlers, and deleting at the status step made
@@ -329,7 +327,7 @@ func (h *Hub) ReleaseJobStream(jobID string) {
 // counter only costs gap detection across a restart, not the live stream.
 // Failures are counted in seqPersistFailures (read via SeqPersistFailureCount)
 // so monitoring can alert on a degraded store without a metrics framework.
-// Called without h.mu held — same rule as prefetchSeq.
+// Called without h.mu held — same rule as ensureSeq.
 func (h *Hub) persistSeq(jobID string, seq int64, terminal bool) {
 	if h.seqStore == nil {
 		return
@@ -354,13 +352,13 @@ func (h *Hub) SeqPersistFailureCount() int64 {
 	return h.seqPersistFailures.Load()
 }
 
-// prefetchSeq speculatively loads a persisted counter into memory before the
-// first post-restart increment for a job. Called WITHOUT h.mu held: the load
-// does SQLite I/O that must not block the Run loop's register/unregister/
-// broadcast paths sharing the hub lock. Concurrent broadcasts for the same
-// job may all load; ensureSeq's locked re-check makes exactly one injection
+// ensureSeq restores a persisted counter into memory before the first
+// post-restart increment for a job. Called WITHOUT h.mu held: the load does
+// SQLite I/O that must not block the Run loop's register/unregister/broadcast
+// paths sharing the hub lock. Concurrent broadcasts for the same job may all
+// load; the locked re-check in injectSeqLocked makes exactly one injection
 // win, so this is at worst a redundant read.
-func (h *Hub) prefetchSeq(jobID string) {
+func (h *Hub) ensureSeq(jobID string) {
 	if h.seqStore == nil {
 		return
 	}
@@ -379,22 +377,6 @@ func (h *Hub) prefetchSeq(jobID string) {
 	h.mu.Lock()
 	h.injectSeqLocked(jobID, lastSeq)
 	h.mu.Unlock()
-}
-
-// ensureSeq falls back to an in-lock restore when prefetchSeq missed (e.g.
-// the job's first broadcast raced past it). Store errors are swallowed here —
-// blocking on I/O under h.mu is worse than starting from scratch — so the
-// common path is a pure map lookup.
-func (h *Hub) ensureSeq(jobID string) {
-	if _, ok := h.seq[jobID]; ok || h.seqStore == nil {
-		return
-	}
-	lastSeq, err := h.seqStore.LoadWSJobSeq(jobID)
-	if err != nil {
-		log.Printf("Failed to load persisted websocket seq under lock for job %s: %v", jobID, err)
-		return
-	}
-	h.injectSeqLocked(jobID, lastSeq)
 }
 
 // injectSeqLocked seeds the in-memory map with a persisted counter unless a

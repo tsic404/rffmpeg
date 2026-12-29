@@ -2,6 +2,8 @@ package websocket
 
 import (
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -113,6 +115,149 @@ func TestHub_NilSeqStoreKeepsLegacyBehavior(t *testing.T) {
 	got := waitForSeq(t, hub, jobID, func(v int64, ok bool) bool { return ok && v == 1 })
 	if got != 1 {
 		t.Fatalf("expected seq=1, got %d", got)
+	}
+}
+
+// lockDetectingSeqStore records any seq-store operation that runs while the
+// hub's h.mu is held. LoadWSJobSeq is backstopped by SQLite, so holding h.mu
+// across it stalls the Run loop's register/unregister/broadcast paths.
+type lockDetectingSeqStore struct {
+	hub *Hub
+	mu  sync.Mutex
+
+	seq        map[string]int64
+	loads      int
+	saves      int
+	deletes    int
+	violations []string
+}
+
+func newLockDetectingSeqStore(seed map[string]int64) *lockDetectingSeqStore {
+	seq := make(map[string]int64, len(seed))
+	for jobID, lastSeq := range seed {
+		seq[jobID] = lastSeq
+	}
+	return &lockDetectingSeqStore{seq: seq}
+}
+
+// Short gaps are other goroutines' critical sections; a lock still held after
+// the deadline means the caller itself is holding h.mu across store I/O.
+func (s *lockDetectingSeqStore) checkLockFree(op string) {
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for !s.hub.mu.TryLock() {
+		if time.Now().After(deadline) {
+			s.mu.Lock()
+			s.violations = append(s.violations, op)
+			s.mu.Unlock()
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	s.hub.mu.Unlock()
+}
+
+func (s *lockDetectingSeqStore) LoadWSJobSeq(jobID string) (int64, error) {
+	s.checkLockFree("LoadWSJobSeq")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loads++
+	return s.seq[jobID], nil
+}
+
+func (s *lockDetectingSeqStore) SaveWSJobSeq(jobID string, lastSeq int64) error {
+	s.checkLockFree("SaveWSJobSeq")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saves++
+	s.seq[jobID] = lastSeq
+	return nil
+}
+
+func (s *lockDetectingSeqStore) DeleteWSJobSeq(jobID string) error {
+	s.checkLockFree("DeleteWSJobSeq")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deletes++
+	delete(s.seq, jobID)
+	return nil
+}
+
+func (s *lockDetectingSeqStore) snapshot() (loads, saves, deletes int, violations []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loads, s.saves, s.deletes, append([]string(nil), s.violations...)
+}
+
+var _ SeqStore = (*lockDetectingSeqStore)(nil)
+
+// TestHub_ConcurrentBroadcastsKeepSeqStoreIOOutsideHubLock guards TSI-5614:
+// the fresh-job ensureSeq fallback ran SQLite I/O under h.mu, stalling the Run
+// loop. Concurrent broadcasts must keep seq order and stay lock-free at the
+// store.
+func TestHub_ConcurrentBroadcastsKeepSeqStoreIOOutsideHubLock(t *testing.T) {
+	const (
+		jobID = "job-lock-free-seq-store"
+		n     = 30
+	)
+	store := newLockDetectingSeqStore(nil)
+	hub := NewHubWithSeqStore(store)
+	store.hub = hub
+	runHub(hub)
+
+	// Raw client without WritePump so the test can inspect seq order, as in
+	// TestHub_ConcurrentBroadcastsPreserveSeqOrder.
+	client := newTestClient(t, hub, jobID)
+	go client.ReadPump()
+	hub.Register(client)
+	waitForTotal(t, hub, 1)
+
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := range n {
+		go func(idx int) {
+			defer wg.Done()
+			_ = hub.BroadcastStderr(jobID, fmt.Sprintf("chunk-%d", idx))
+		}(i)
+	}
+	wg.Wait()
+
+	var seqs []int64
+	deadline := time.Now().Add(2 * time.Second)
+	for len(seqs) < n && time.Now().Before(deadline) {
+		select {
+		case data := <-client.send:
+			if seq := extractSeq(t, data); seq > 0 {
+				seqs = append(seqs, seq)
+			}
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if len(seqs) != n {
+		t.Fatalf("expected %d sequenced messages, got %d", n, len(seqs))
+	}
+	for i, seq := range seqs {
+		if seq != int64(i+1) {
+			t.Fatalf("message %d: expected seq %d, got %d", i, i+1, seq)
+		}
+	}
+
+	if err := hub.BroadcastComplete(jobID, 0); err != nil {
+		t.Fatalf("complete broadcast: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, _, deletes, _ := store.snapshot(); deletes > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	loads, saves, deletes, violations := store.snapshot()
+	if len(violations) > 0 {
+		t.Fatalf("seq store I/O ran while h.mu was held: %v", violations)
+	}
+	if loads == 0 || saves == 0 || deletes == 0 {
+		t.Fatalf("seq store was not exercised (loads=%d saves=%d deletes=%d)", loads, saves, deletes)
 	}
 }
 
