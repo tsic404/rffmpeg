@@ -49,6 +49,28 @@ func TestWorkerStateTable_UpdateAndGet(t *testing.T) {
 	}
 }
 
+func TestWorkerStateTable_ActiveJobsIsolatedFromHeartbeatPayload(t *testing.T) {
+	table := NewWorkerStateTable(30 * time.Second)
+	jobs := []string{"job-1", "job-2"}
+	table.UpdateFromHeartbeat(protocol.WorkerHeartbeatPayload{
+		WorkerID:   "worker-1",
+		Status:     "online",
+		ActiveJobs: jobs,
+		Timestamp:  time.Now(),
+	})
+
+	jobs[0] = "mutated"
+	jobs = append(jobs, "job-3")
+
+	state, ok := table.Get("worker-1")
+	if !ok {
+		t.Fatal("expected worker-1 to exist")
+	}
+	if want := []string{"job-1", "job-2"}; !slices.Equal(state.ActiveJobs, want) {
+		t.Fatalf("ActiveJobs = %v, want %v; heartbeat payload must not alias table state", state.ActiveJobs, want)
+	}
+}
+
 func TestWorkerStateTable_EWMAConvergence(t *testing.T) {
 	table := NewWorkerStateTable(30 * time.Second)
 

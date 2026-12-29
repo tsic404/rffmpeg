@@ -63,7 +63,10 @@ func (t *WorkerStateTable) UpdateFromHeartbeat(payload protocol.WorkerHeartbeatP
 	} else {
 		state.GPUMetricsValid = false
 	}
-	state.ActiveJobs = payload.ActiveJobs
+	// Heartbeat payloads are decoded per request and may be reused by the
+	// caller; the table must own its slice so later mutations cannot rewrite
+	// published worker state.
+	state.ActiveJobs = append([]string(nil), payload.ActiveJobs...)
 	state.JobsPerSec = payload.JobsPerSec
 	state.CompletedJobs = payload.CompletedJobs
 	state.QueueDepth = payload.QueueDepth
