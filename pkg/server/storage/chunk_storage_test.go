@@ -356,15 +356,20 @@ func TestChunkExistsRequiresExactSize(t *testing.T) {
 	}
 }
 
-// failingWriteCloser is an io.WriteCloser whose Write succeeds but whose Close
-// returns a fixed error, simulating a close-time (flush) ENOSPC that a regular
+// failingWriteCloser is an assembledFile whose Write succeeds but whose Sync
+// or Close returns a fixed error, simulating a flush-time ENOSPC that a regular
 // filesystem cannot reproduce portably.
 type failingWriteCloser struct {
+	syncErr  error
 	closeErr error
 }
 
 func (f *failingWriteCloser) Write(p []byte) (int, error) {
 	return len(p), nil
+}
+
+func (f *failingWriteCloser) Sync() error {
+	return f.syncErr
 }
 
 func (f *failingWriteCloser) Close() error {
@@ -380,6 +385,156 @@ func TestAssembleChunksInto_CloseErrorPropagates(t *testing.T) {
 	}
 	if !errors.Is(err, syscall.ENOSPC) {
 		t.Errorf("expected ENOSPC in wrapped close error, got: %v", err)
+	}
+}
+
+func TestAssembleChunksInto_SyncErrorPropagates(t *testing.T) {
+	dst := &failingWriteCloser{syncErr: syscall.EIO}
+
+	_, _, err := assembleChunksInto(dst, nil)
+	if err == nil {
+		t.Fatal("expected sync error to propagate, got nil")
+	}
+	if !errors.Is(err, syscall.EIO) {
+		t.Errorf("expected EIO in wrapped sync error, got: %v", err)
+	}
+}
+
+// orderRecordingWriter records whether Sync runs after all writes and before
+// Close, the order that makes an assembled file durable before the caller
+// renames it into place.
+type orderRecordingWriter struct {
+	writes          int
+	synced          bool
+	closed          bool
+	syncedBeforeCls bool
+}
+
+func (r *orderRecordingWriter) Write(p []byte) (int, error) {
+	if r.synced || r.closed {
+		return 0, errors.New("write after sync/close")
+	}
+	r.writes++
+	return len(p), nil
+}
+
+func (r *orderRecordingWriter) Sync() error {
+	if r.closed {
+		return errors.New("sync after close")
+	}
+	r.synced = true
+	return nil
+}
+
+func (r *orderRecordingWriter) Close() error {
+	r.syncedBeforeCls = r.synced
+	r.closed = true
+	return nil
+}
+
+func TestAssembleChunksInto_SyncsBeforeClose(t *testing.T) {
+	chunkPath := filepath.Join(t.TempDir(), "chunk_0")
+	data := []byte("chunk0")
+	if err := os.WriteFile(chunkPath, data, 0o644); err != nil {
+		t.Fatalf("WriteFile chunk: %v", err)
+	}
+
+	dst := &orderRecordingWriter{}
+	totalSize, checksum, err := assembleChunksInto(dst, []chunkSource{{path: chunkPath, size: int64(len(data))}})
+	if err != nil {
+		t.Fatalf("assembleChunksInto: %v", err)
+	}
+	if totalSize != int64(len(data)) {
+		t.Errorf("expected total size %d, got %d", len(data), totalSize)
+	}
+	sum := sha256.Sum256(data)
+	if want := hex.EncodeToString(sum[:]); checksum != want {
+		t.Errorf("expected checksum %s, got %s", want, checksum)
+	}
+	if dst.writes == 0 {
+		t.Fatal("expected chunk bytes to be written before sync")
+	}
+	if !dst.closed {
+		t.Fatal("expected assembled file to be closed")
+	}
+	if !dst.syncedBeforeCls {
+		t.Fatal("expected assembled file to be synced before close")
+	}
+}
+
+func TestPublishFileSyncsFilesDirAfterRename(t *testing.T) {
+	baseDir := t.TempDir()
+	filesDir := filepath.Join(baseDir, "files")
+	if err := os.MkdirAll(filesDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll files: %v", err)
+	}
+	store, err := New(baseDir)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+
+	fileID := strings.Repeat("a", 64)
+	tmpPath := filepath.Join(filesDir, ".assemble-test")
+	if err := os.WriteFile(tmpPath, []byte("assembled"), 0o644); err != nil {
+		t.Fatalf("WriteFile temp: %v", err)
+	}
+
+	var syncedDirs []string
+	renamedBeforeSync := false
+	oldSyncDir := syncDir
+	syncDir = func(dir string) error {
+		syncedDirs = append(syncedDirs, dir)
+		_, statErr := os.Stat(store.GetFilePath(fileID))
+		renamedBeforeSync = statErr == nil
+		return oldSyncDir(dir)
+	}
+	defer func() { syncDir = oldSyncDir }()
+
+	finalPath, err := store.PublishFile(tmpPath, fileID)
+	if err != nil {
+		t.Fatalf("PublishFile: %v", err)
+	}
+	if finalPath != store.GetFilePath(fileID) {
+		t.Errorf("finalPath = %q, want %q", finalPath, store.GetFilePath(fileID))
+	}
+	if len(syncedDirs) != 1 || syncedDirs[0] != filesDir {
+		t.Errorf("syncDir calls = %v, want [%q]", syncedDirs, filesDir)
+	}
+	if !renamedBeforeSync {
+		t.Fatal("expected files directory to be synced only after the rename")
+	}
+	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+		t.Errorf("expected temp file to be moved away, stat err = %v", err)
+	}
+}
+
+func TestPublishFileSyncErrorPropagates(t *testing.T) {
+	baseDir := t.TempDir()
+	filesDir := filepath.Join(baseDir, "files")
+	if err := os.MkdirAll(filesDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll files: %v", err)
+	}
+	store, err := New(baseDir)
+	if err != nil {
+		t.Fatalf("Failed to create storage: %v", err)
+	}
+
+	fileID := strings.Repeat("b", 64)
+	tmpPath := filepath.Join(filesDir, ".assemble-test")
+	if err := os.WriteFile(tmpPath, []byte("assembled"), 0o644); err != nil {
+		t.Fatalf("WriteFile temp: %v", err)
+	}
+
+	oldSyncDir := syncDir
+	syncDir = func(string) error { return syscall.EIO }
+	defer func() { syncDir = oldSyncDir }()
+
+	_, err = store.PublishFile(tmpPath, fileID)
+	if err == nil {
+		t.Fatal("expected files directory sync error to propagate, got nil")
+	}
+	if !errors.Is(err, syscall.EIO) {
+		t.Errorf("expected EIO in wrapped sync error, got: %v", err)
 	}
 }
 

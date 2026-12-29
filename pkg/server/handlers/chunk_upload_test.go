@@ -147,6 +147,17 @@ func (f *failingAssembleStorage) AssembleChunks(uploadID string, totalChunks int
 	return "", 0, "", f.err
 }
 
+// failingPublishStorage delegates every method to a real *storage.Storage
+// except PublishFile, which reports a sync failure of the files directory.
+type failingPublishStorage struct {
+	*storage.Storage
+	err error
+}
+
+func (f *failingPublishStorage) PublishFile(tmpPath, fileID string) (string, error) {
+	return "", f.err
+}
+
 func TestUploadChunk_DiskFullReturns507AndLogs(t *testing.T) {
 	database, err := db.New(":memory:")
 	if err != nil {
@@ -301,6 +312,52 @@ func TestCompleteChunkUpload_DiskFullReturns507AndLogs(t *testing.T) {
 	}
 	if !strings.Contains(logBuf.String(), "no space left on device") {
 		t.Errorf("expected ENOSPC cause in log, got: %q", logBuf.String())
+	}
+}
+
+// TestCompleteChunkUpload_PublishFailureReturns500AndReopensSession checks
+// that a failure to sync the files directory after rename is reported to the
+// client and leaves the session uploadable again instead of completed.
+func TestCompleteChunkUpload_PublishFailureReturns500AndReopensSession(t *testing.T) {
+	srv := newChunkTestServer(t)
+
+	content := []byte("helloworld")
+	session, err := srv.db.CreateUploadSession("video.mp4", int64(len(content)), 5, 2, nil)
+	if err != nil {
+		t.Fatalf("CreateUploadSession: %v", err)
+	}
+	if rec := srv.uploadChunk(t, session.ID, 0, content[:5]); rec.Code != http.StatusOK {
+		t.Fatalf("chunk 0: expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := srv.uploadChunk(t, session.ID, 1, content[5:]); rec.Code != http.StatusOK {
+		t.Fatalf("chunk 1: expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	srv.handler.storage = &failingPublishStorage{
+		Storage: srv.store,
+		err:     fmt.Errorf("failed to sync files directory: %w", syscall.EIO),
+	}
+
+	rec := srv.complete(t, session.ID, sha256Hex(content))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d (body: %s)", rec.Code, rec.Body.String())
+	}
+
+	var resp protocol.ErrorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.Code != protocol.ErrCodeInternalError {
+		t.Errorf("expected code %q, got %q", protocol.ErrCodeInternalError, resp.Code)
+	}
+	if resp.Message != "Failed to finalize uploaded file" {
+		t.Errorf("unexpected message: %q", resp.Message)
+	}
+	if got := srv.sessionStatus(t, session.ID); got != protocol.UploadSessionStatusInProgress {
+		t.Errorf("session status = %q, want %q", got, protocol.UploadSessionStatusInProgress)
+	}
+	if got := srv.fileRecordCount(t); got != 0 {
+		t.Errorf("files table has %d rows, want 0", got)
 	}
 }
 
