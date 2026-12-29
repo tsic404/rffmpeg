@@ -543,6 +543,73 @@ func TestConcurrentReregisterSingleflight(t *testing.T) {
 	}
 }
 
+// TestConcurrentReregisterSingleflightReportsFailure hammers reregister() from
+// many goroutines while the server rejects registration. The worker always
+// carries an ID (the constructor seeds one and a failed register leaves it
+// alone), so coalesced callers must not read that stale ID as success: every
+// caller has to see the in-flight registration's failure and take the
+// failure path.
+func TestConcurrentReregisterSingleflightReportsFailure(t *testing.T) {
+	var mu sync.Mutex
+	registrations := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/workers/register" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		registrations++
+		first := registrations == 1
+		mu.Unlock()
+		if first {
+			// Hold the winning registration in flight so the other callers
+			// definitely coalesce onto it instead of racing past it.
+			time.Sleep(100 * time.Millisecond)
+		}
+		http.Error(w, "registration rejected", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	w, err := New(Config{ServerURL: srv.URL})
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	beforeID := w.ID()
+	if beforeID == "" {
+		t.Fatal("worker has no ID before reregister; failure test needs a stale ID to detect")
+	}
+
+	const n = 20
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make([]bool, n)
+	for i := range n {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			results[i] = w.reregister()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	mu.Lock()
+	total := registrations
+	mu.Unlock()
+	if total != 1 {
+		t.Errorf("server received %d registration requests under concurrent reregister; want exactly 1", total)
+	}
+	for i, ok := range results {
+		if ok {
+			t.Errorf("reregister goroutine %d returned true after failed registration", i)
+		}
+	}
+	if got := w.ID(); got != beforeID {
+		t.Errorf("worker ID changed after failed re-registration: got %q, want %q", got, beforeID)
+	}
+}
+
 // TestExecutor_PdeathsigKillsChildOnParentDeath verifies that the executor
 // sets PR_SET_PDEATHSIG so ffmpeg is reaped when the parent worker dies
 // (SIGKILL/crash), preventing orphaned ffmpeg processes from holding GPU

@@ -88,8 +88,8 @@ type Worker struct {
 	// concurrently; without serialization the ID swap races with readers and
 	// an in-flight job can end up reported under two identities.
 	regMu        sync.Mutex
-	reregisterMu sync.Mutex // held while a re-registration is in flight (singleflight)
-	registering  bool       // guarded by reregisterMu
+	reregisterMu sync.Mutex          // held while a re-registration is in flight (singleflight)
+	inflightReg  *registrationFlight // guarded by reregisterMu
 
 	// stopCh is closed by Stop() to break the Start loop; jobsWG tracks
 	// in-flight jobs so Stop can wait for their upload/cleanup to finish.
@@ -329,6 +329,13 @@ func (w *Worker) register(caps protocol.WorkerCapabilities, firstRegistration bo
 	return nil
 }
 
+// registrationFlight carries the outcome of one in-flight re-registration to
+// every caller that coalesced onto it.
+type registrationFlight struct {
+	done      chan struct{}
+	succeeded bool
+}
+
 // reregister attempts to re-register with the server after detecting that the
 // worker record was lost (e.g., after server restart cleared all workers).
 // Returns true if re-registration succeeded.
@@ -340,22 +347,25 @@ func (w *Worker) register(caps protocol.WorkerCapabilities, firstRegistration bo
 func (w *Worker) reregister() bool {
 	w.reregisterMu.Lock()
 	// Reuse an in-flight registration if one is running.
-	if w.registering {
+	if flight := w.inflightReg; flight != nil {
 		w.reregisterMu.Unlock()
-		// Wait for the in-flight registration to finish, then report
-		// success based on whether it changed our identity successfully.
-		w.regMu.Lock()
-		registered := w.id != ""
-		w.regMu.Unlock()
-		return registered
+		// Wait for that registration to finish and report its actual
+		// outcome. Reading w.id here would treat a failed re-registration
+		// as success whenever an old ID is still stored.
+		<-flight.done
+		return flight.succeeded
 	}
-	w.registering = true
+	flight := &registrationFlight{done: make(chan struct{})}
+	w.inflightReg = flight
 	w.reregisterMu.Unlock()
 
+	succeeded := false
 	defer func() {
+		flight.succeeded = succeeded
 		w.reregisterMu.Lock()
-		w.registering = false
+		w.inflightReg = nil
 		w.reregisterMu.Unlock()
+		close(flight.done)
 	}()
 
 	log.Printf("Attempting re-registration with server...")
@@ -363,10 +373,9 @@ func (w *Worker) reregister() bool {
 		log.Printf("Re-registration failed: %v", err)
 		return false
 	}
-	w.regMu.Lock()
-	currentID := w.id
-	w.regMu.Unlock()
+	currentID := w.ID()
 	log.Printf("Re-registration successful, worker ID: %s", currentID)
+	succeeded = true
 	return true
 }
 
