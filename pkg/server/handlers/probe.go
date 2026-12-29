@@ -76,11 +76,14 @@ func (h *Handler) Probe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, inputErr)
 		return
 	}
-	if inputClass == probeInputFileID && !h.storage.FileExists(req.Input) {
-		writeError(w, http.StatusBadRequest, protocol.NewProtocolError(
-			protocol.ErrCodeNotFound, "Input file not found: "+req.Input, nil,
-		))
-		return
+	if inputClass == probeInputFileID {
+		exists, err := h.storage.TouchFile(req.Input)
+		if err != nil || !exists {
+			writeError(w, http.StatusBadRequest, protocol.NewProtocolError(
+				protocol.ErrCodeNotFound, "Input file not found: "+req.Input, err,
+			))
+			return
+		}
 	}
 
 	liveWorkers, err := h.db.GetLiveSchedulableWorkers(h.heartbeatTimeout)

@@ -272,7 +272,9 @@ func (h *Handler) DownloadOutput(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", "attachment; filename="+fileID)
-	io.Copy(w, file)
+	if _, err := io.Copy(w, file); err != nil {
+		log.Printf("Failed to stream output file %s: %v", fileID, err)
+	}
 }
 
 // DownloadFile handles input file download
@@ -295,5 +297,7 @@ func (h *Handler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", "attachment; filename="+fileID)
-	io.Copy(w, file)
+	if _, err := io.Copy(w, file); err != nil {
+		log.Printf("Failed to stream input file %s: %v", fileID, err)
+	}
 }
