@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/tsic404/rffmpeg/pkg/protocol"
@@ -104,9 +105,9 @@ func (c *Client) ListWorkers() ([]WorkerInfo, error) {
 
 // GetWorker retrieves a single worker by ID
 func (c *Client) GetWorker(workerID string) (*WorkerInfo, error) {
-	url := c.serverURL + "/api/v1/workers/" + workerID
+	endpoint := c.serverURL + "/api/v1/workers/" + url.PathEscape(workerID)
 
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequest("GET", endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -412,9 +413,9 @@ func (c *Client) ListAllFormats(jsonOut bool) ([]string, error) {
 
 // ListWorkersByEncoder retrieves workers that have a specific encoder
 func (c *Client) ListWorkersByEncoder(encoderName string) ([]WorkerInfo, error) {
-	url := c.serverURL + "/api/v1/encoders/" + encoderName + "/workers"
+	endpoint := c.serverURL + "/api/v1/encoders/" + url.PathEscape(encoderName) + "/workers"
 
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequest("GET", endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
