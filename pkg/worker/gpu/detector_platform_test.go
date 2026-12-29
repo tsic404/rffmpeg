@@ -281,7 +281,7 @@ func TestCheckQSVHealth__reportsHealthyWhenProbeSucceeds(t *testing.T) {
 	writeFakeCommand(t, dir, "ffmpeg", "#!/bin/sh\nexit 0\n")
 	isolatePath(t, dir)
 
-	healthy, errMsg := CheckQSVHealth("/dev/dri/renderD128")
+	healthy, errMsg := CheckQSVHealth("/dev/dri/renderD128", "")
 	if !healthy {
 		t.Errorf("CheckQSVHealth() = (false, %q), want healthy", errMsg)
 	}
@@ -303,7 +303,7 @@ func TestCheckQSVHealth__reportsMissingMediaSDKForMFXFailures(t *testing.T) {
 			writeFakeCommand(t, dir, "ffmpeg", "#!/bin/sh\necho '"+marker+"' >&2\nexit 1\n")
 			isolatePath(t, dir)
 
-			healthy, errMsg := CheckQSVHealth("/dev/dri/renderD128")
+			healthy, errMsg := CheckQSVHealth("/dev/dri/renderD128", "")
 			if healthy {
 				t.Fatal("CheckQSVHealth() reported healthy for a failed MFX session")
 			}
@@ -319,7 +319,7 @@ func TestCheckQSVHealth__returnsRawStderrForUnclassifiedFailure(t *testing.T) {
 	writeFakeCommand(t, dir, "ffmpeg", "#!/bin/sh\necho 'unexpected ffmpeg failure' >&2\nexit 1\n")
 	isolatePath(t, dir)
 
-	healthy, errMsg := CheckQSVHealth("/dev/dri/renderD128")
+	healthy, errMsg := CheckQSVHealth("/dev/dri/renderD128", "")
 	if healthy {
 		t.Fatal("CheckQSVHealth() reported healthy for a failing probe")
 	}
@@ -331,12 +331,30 @@ func TestCheckQSVHealth__returnsRawStderrForUnclassifiedFailure(t *testing.T) {
 func TestCheckQSVHealth__failsWhenFFmpegIsMissing(t *testing.T) {
 	isolatePath(t, t.TempDir())
 
-	healthy, errMsg := CheckQSVHealth("/dev/dri/renderD128")
+	healthy, errMsg := CheckQSVHealth("/dev/dri/renderD128", "")
 	if healthy {
 		t.Fatal("CheckQSVHealth() reported healthy without an ffmpeg binary")
 	}
 	if errMsg != "" {
 		t.Errorf("errMsg = %q, want empty when no command ran", errMsg)
+	}
+}
+
+func TestCheckQSVHealth__usesConfiguredFFmpegPath(t *testing.T) {
+	dir := t.TempDir()
+	ffmpegPath := filepath.Join(dir, "custom-ffmpeg")
+	if err := os.WriteFile(ffmpegPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write fake custom ffmpeg: %v", err)
+	}
+	// Keep PATH empty so only the explicit ffmpegPath can satisfy the probe.
+	isolatePath(t, t.TempDir())
+
+	healthy, errMsg := CheckQSVHealth("/dev/dri/renderD128", ffmpegPath)
+	if !healthy {
+		t.Errorf("CheckQSVHealth() = (false, %q), want healthy via configured ffmpegPath", errMsg)
+	}
+	if errMsg != "" {
+		t.Errorf("errMsg = %q, want empty for a healthy probe", errMsg)
 	}
 }
 

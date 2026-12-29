@@ -335,9 +335,18 @@ func (f *EncoderFallback) buildFallbackArgs(args []string, swEncoder string, out
 		result = append(result, arg)
 	}
 
-	// No selection to rewrite (e.g. the encoder was inferred): append one.
+	// No selection to rewrite (e.g. the encoder was inferred): add one. Keep it
+	// before an existing output token: options after the output path are parsed
+	// as output options, not as the video encoder for that file.
 	if !hasPrimary {
-		result = append(result, "-c:v", string(swEncoder))
+		if idx := outputArgIndex(result); idx >= 0 {
+			result = append(result, "", "")
+			copy(result[idx+2:], result[idx:])
+			result[idx] = "-c:v"
+			result[idx+1] = string(swEncoder)
+		} else {
+			result = append(result, "-c:v", string(swEncoder))
+		}
 	}
 
 	// Ensure output path is preserved

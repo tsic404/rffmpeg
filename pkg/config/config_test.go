@@ -6,8 +6,10 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	tlspkg "github.com/tsic404/rffmpeg/pkg/tls"
 )
@@ -196,27 +198,246 @@ func TestResolvePaths(t *testing.T) {
 	}
 }
 
-func TestParseTLSVersion(t *testing.T) {
+func TestParseTLSVersion__acceptsCanonicalSpellingsCaseInsensitively(t *testing.T) {
 	tests := []struct {
 		input    string
 		expected uint16
 	}{
 		{"TLS1.0", 0x0301},
 		{"TLS10", 0x0301},
+		{"1.0", 0x0301},
 		{"TLS1.1", 0x0302},
 		{"TLS11", 0x0302},
+		{"1.1", 0x0302},
 		{"TLS1.2", 0x0303},
 		{"TLS12", 0x0303},
+		{"1.2", 0x0303},
 		{"TLS1.3", 0x0304},
 		{"TLS13", 0x0304},
-		{"unknown", 0x0303}, // Default to TLS 1.2
+		{"1.3", 0x0304},
+		{"tls1.0", 0x0301},
+		{"Tls10", 0x0301},
+		{"tls1.1", 0x0302},
+		{"tLs11", 0x0302},
+		{"tls1.2", 0x0303},
+		{"tLs12", 0x0303},
+		{"tls1.3", 0x0304},
+		{"Tls13", 0x0304},
 	}
 
 	for _, tt := range tests {
-		result := parseTLSVersion(tt.input)
-		if result != tt.expected {
-			t.Errorf("parseTLSVersion(%s) = %x, expected %x", tt.input, result, tt.expected)
+		result, err := parseTLSVersion(tt.input)
+		if err != nil {
+			t.Errorf("parseTLSVersion(%q) returned error: %v", tt.input, err)
+			continue
 		}
+		if result != tt.expected {
+			t.Errorf("parseTLSVersion(%q) = %x, expected %x", tt.input, result, tt.expected)
+		}
+	}
+}
+
+func TestParseTLSVersion__rejectsUnknownAndWhitespaceValues(t *testing.T) {
+	inputs := []string{"TLS1.4", "unknown", " TLS1.3", "TLS1.3 ", "   ", "TLS1.3\t"}
+	for _, input := range inputs {
+		result, err := parseTLSVersion(input)
+		if err == nil {
+			t.Errorf("parseTLSVersion(%q) = %x, want an error", input, result)
+			continue
+		}
+		if result != 0 {
+			t.Errorf("parseTLSVersion(%q) result = %x, want zero on error", input, result)
+		}
+		for _, want := range []string{
+			"--tls-min-version",
+			strconv.Quote(input),
+			"TLS1.0",
+			"TLS1.1",
+			"TLS1.2",
+			"TLS1.3",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("parseTLSVersion(%q) error = %q, want it to contain %q", input, err, want)
+			}
+		}
+	}
+}
+
+func TestLoadFromFile__parsesDurationStrings(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.json")
+	content := `{
+		"job_timeout": "45m",
+		"no_worker_job_timeout": "90s",
+		"worker_heartbeat_timeout": 2500000000,
+		"tls": {
+			"expiration_check_interval": "12h"
+		}
+	}`
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := LoadFromFile(configPath)
+	if err != nil {
+		t.Fatalf("LoadFromFile() error = %v", err)
+	}
+	if cfg.JobTimeout != 45*time.Minute {
+		t.Errorf("JobTimeout = %v, want 45m", cfg.JobTimeout)
+	}
+	if cfg.NoWorkerJobTimeout != 90*time.Second {
+		t.Errorf("NoWorkerJobTimeout = %v, want 90s", cfg.NoWorkerJobTimeout)
+	}
+	if cfg.WorkerHeartbeatTimeout != 2500*time.Millisecond {
+		t.Errorf("WorkerHeartbeatTimeout = %v, want 2.5s from integer nanoseconds", cfg.WorkerHeartbeatTimeout)
+	}
+	if cfg.TLS == nil || cfg.TLS.ExpirationCheckInterval != 12*time.Hour {
+		t.Errorf("TLS.ExpirationCheckInterval = %v, want 12h", cfg.TLS.ExpirationCheckInterval)
+	}
+}
+
+func TestLoadFromFile__invalidDurationStringKeepsDefault(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.json")
+	content := `{"job_timeout": "not-a-duration"}`
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := LoadFromFile(configPath)
+	if err != nil {
+		t.Fatalf("LoadFromFile() error = %v", err)
+	}
+	if cfg.JobTimeout != DefaultServerConfig().JobTimeout {
+		t.Errorf("JobTimeout = %v, want default %v", cfg.JobTimeout, DefaultServerConfig().JobTimeout)
+	}
+}
+
+func TestMerge__tlsMinVersionPreservesLowerLayerAndSwitch(t *testing.T) {
+	tests := []struct {
+		name           string
+		lowerMin       uint16
+		lowerEnabled   bool
+		flagTLSEnabled bool
+		flagMinVersion string
+		wantMin        uint16
+		wantEnabled    bool
+	}{
+		{
+			name:         "unset preserves lower version",
+			lowerMin:     0x0304,
+			lowerEnabled: true,
+			wantMin:      0x0304,
+			wantEnabled:  true,
+		},
+		{
+			name:           "valid value overrides lower while TLS enabled",
+			lowerMin:       0x0304,
+			lowerEnabled:   true,
+			flagMinVersion: "TLS1.2",
+			wantMin:        0x0303,
+			wantEnabled:    true,
+		},
+		{
+			name:           "valid value overrides lower without enabling TLS",
+			lowerMin:       0x0303,
+			lowerEnabled:   false,
+			flagMinVersion: "TLS1.3",
+			wantMin:        0x0304,
+			wantEnabled:    false,
+		},
+		{
+			name:           "valid value does not disable TLS",
+			lowerMin:       0x0303,
+			lowerEnabled:   true,
+			flagMinVersion: "1.3",
+			wantMin:        0x0304,
+			wantEnabled:    true,
+		},
+		{
+			name:           "tls flag enables independently of min version",
+			lowerMin:       0x0303,
+			lowerEnabled:   false,
+			flagTLSEnabled: true,
+			flagMinVersion: "1.2",
+			wantMin:        0x0303,
+			wantEnabled:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultServerConfig()
+			cfg.TLS.MinVersion = tt.lowerMin
+			cfg.TLS.Enabled = tt.lowerEnabled
+
+			if err := cfg.Merge(&Flags{TLSEnabled: tt.flagTLSEnabled, TLSMinVersion: tt.flagMinVersion}); err != nil {
+				t.Fatalf("Merge() error = %v", err)
+			}
+			if cfg.TLS.MinVersion != tt.wantMin {
+				t.Errorf("TLS.MinVersion = %x, want %x", cfg.TLS.MinVersion, tt.wantMin)
+			}
+			if cfg.TLS.Enabled != tt.wantEnabled {
+				t.Errorf("TLS.Enabled = %v, want %v", cfg.TLS.Enabled, tt.wantEnabled)
+			}
+		})
+	}
+}
+
+func TestMerge__unknownTLSMinVersionReturnsErrorWithoutMutating(t *testing.T) {
+	tests := []struct {
+		name       string
+		tlsEnabled bool
+		lowerMin   uint16
+		input      string
+	}{
+		{name: "TLS enabled", tlsEnabled: true, lowerMin: 0x0303, input: "TLS9.9"},
+		{name: "TLS disabled", tlsEnabled: false, lowerMin: 0x0303, input: "TLS9.9"},
+		{name: "padded value", tlsEnabled: true, lowerMin: 0x0304, input: " TLS1.3 "},
+		{name: "pure whitespace", tlsEnabled: false, lowerMin: 0x0303, input: "   "},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultServerConfig()
+			cfg.TLS.Enabled = tt.tlsEnabled
+			cfg.TLS.MinVersion = tt.lowerMin
+			flags := &Flags{
+				Port:          "9999",
+				DataDir:       "/changed",
+				TLSEnabled:    true,
+				TLSMinVersion: tt.input,
+			}
+
+			err := cfg.Merge(flags)
+			if err == nil {
+				t.Fatal("Merge() error = nil, want unknown TLS version error")
+			}
+			for _, want := range []string{
+				"--tls-min-version",
+				strconv.Quote(tt.input),
+				"TLS1.0",
+				"TLS1.1",
+				"TLS1.2",
+				"TLS1.3",
+			} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Merge() error = %q, want it to contain %q", err, want)
+				}
+			}
+			if cfg.Port != "8080" {
+				t.Errorf("Port = %q, want untouched default 8080", cfg.Port)
+			}
+			if cfg.DataDir != "./data" {
+				t.Errorf("DataDir = %q, want untouched default ./data", cfg.DataDir)
+			}
+			if cfg.TLS.Enabled != tt.tlsEnabled {
+				t.Errorf("TLS.Enabled = %v, want untouched %v on merge error", cfg.TLS.Enabled, tt.tlsEnabled)
+			}
+			if cfg.TLS.MinVersion != tt.lowerMin {
+				t.Errorf("TLS.MinVersion = %x, want untouched %x", cfg.TLS.MinVersion, tt.lowerMin)
+			}
+		})
 	}
 }
 

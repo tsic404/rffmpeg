@@ -5,7 +5,6 @@ import (
 	"context"
 	"os/exec"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -20,7 +19,12 @@ const QSVHealthTimeout = 5 * time.Second
 // On systems where intel-media-sdk or vpl-gpu-rt is not installed, this
 // check will return false. In that case, rffmpeg should prefer VA-API
 // encoders (h264_vaapi, etc.) which rely only on intel-media-driver.
-func CheckQSVHealth(renderDevicePath string) (healthy bool, errMsg string) {
+//
+// ffmpegPath is the ffmpeg binary to run; empty means "ffmpeg" on PATH.
+func CheckQSVHealth(renderDevicePath, ffmpegPath string) (healthy bool, errMsg string) {
+	if ffmpegPath == "" {
+		ffmpegPath = "ffmpeg"
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), QSVHealthTimeout)
 	defer cancel()
 
@@ -36,13 +40,8 @@ func CheckQSVHealth(renderDevicePath string) (healthy bool, errMsg string) {
 		"-f", "null",
 		"-",
 	}
-	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
-	// Pdeathsig reaps ffmpeg if the worker dies while a QSV health probe
-	// is in flight.
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setpgid:   true,
-		Pdeathsig: syscall.SIGKILL,
-	}
+	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
+	bindProcessGroup(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()

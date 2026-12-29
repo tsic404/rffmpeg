@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -169,6 +170,7 @@ func LoadFromFile(path string) (*ServerConfig, error) {
 	}
 
 	config := DefaultServerConfig()
+	data = normalizeJSONDurations(data)
 	if err := json.Unmarshal(data, config); err != nil {
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
 	}
@@ -179,6 +181,83 @@ func LoadFromFile(path string) (*ServerConfig, error) {
 	}
 
 	return config, nil
+}
+
+// normalizeJSONDurations rewrites human-readable duration strings in a config
+// file into the integer nanoseconds encoding/json expects for time.Duration.
+// Env and flag paths already accept values like "30s", and a config file that
+// rejected them would force operators to hand-convert units. Invalid or
+// negative strings log and keep the default, matching parseDurationOrLog.
+// Non-object input is returned unchanged so the final Unmarshal reports the
+// usual syntax/type error.
+func normalizeJSONDurations(data []byte) []byte {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return data
+	}
+
+	defaults := DefaultServerConfig()
+	durationFields := map[string]time.Duration{
+		"worker_heartbeat_timeout":     defaults.WorkerHeartbeatTimeout,
+		"worker_offline_threshold":     defaults.WorkerOfflineThreshold,
+		"worker_health_check_interval": defaults.WorkerHealthCheckInterval,
+		"input_file_ttl":               defaults.InputFileTTL,
+		"input_file_cleanup_interval":  defaults.InputFileCleanupInterval,
+		"job_timeout":                  defaults.JobTimeout,
+		"schedule_interval":            defaults.ScheduleInterval,
+		"timeout_check_interval":       defaults.TimeoutCheckInterval,
+		"no_worker_job_timeout":        defaults.NoWorkerJobTimeout,
+	}
+
+	changed := false
+	for key, fallback := range durationFields {
+		value, ok := raw[key]
+		if !ok {
+			continue
+		}
+		if normalized, ok := normalizeJSONDuration(key, value, fallback); ok {
+			raw[key] = normalized
+			changed = true
+		}
+	}
+
+	if tlsValue, ok := raw["tls"]; ok {
+		var tlsFields map[string]json.RawMessage
+		if err := json.Unmarshal(tlsValue, &tlsFields); err == nil {
+			if value, ok := tlsFields["expiration_check_interval"]; ok {
+				fallback := tlspkg.DefaultConfig().ExpirationCheckInterval
+				if normalized, ok := normalizeJSONDuration("tls.expiration_check_interval", value, fallback); ok {
+					tlsFields["expiration_check_interval"] = normalized
+					if encoded, err := json.Marshal(tlsFields); err == nil {
+						raw["tls"] = encoded
+						changed = true
+					}
+				}
+			}
+		}
+	}
+
+	if !changed {
+		return data
+	}
+	normalized, err := json.Marshal(raw)
+	if err != nil {
+		return data
+	}
+	return normalized
+}
+
+func normalizeJSONDuration(name string, value json.RawMessage, fallback time.Duration) (json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(value)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return nil, false
+	}
+	var text string
+	if err := json.Unmarshal(trimmed, &text); err != nil {
+		return nil, false
+	}
+	d := parseDurationOrLog(name, text, fallback)
+	return json.RawMessage(strconv.FormatInt(int64(d), 10)), true
 }
 
 // LoadFromEnv loads configuration from environment variables
@@ -360,8 +439,19 @@ func LoadFromEnv() *ServerConfig {
 	return config
 }
 
-// Merge merges command-line flags into the configuration
-func (c *ServerConfig) Merge(flags *Flags) {
+// Merge merges command-line flags into the configuration. Invalid flag values
+// that cannot be safely defaulted (an unknown TLS version) return an error
+// before any flags are applied.
+func (c *ServerConfig) Merge(flags *Flags) error {
+	var tlsMinVersion uint16
+	if flags.TLSMinVersion != "" {
+		version, err := parseTLSVersion(flags.TLSMinVersion)
+		if err != nil {
+			return err
+		}
+		tlsMinVersion = version
+	}
+
 	if flags.Port != "" {
 		c.Port = flags.Port
 	}
@@ -458,11 +548,13 @@ func (c *ServerConfig) Merge(flags *Flags) {
 		c.TLS.MTLS = true
 	}
 	if flags.TLSMinVersion != "" {
-		c.TLS.MinVersion = parseTLSVersion(flags.TLSMinVersion)
+		c.TLS.MinVersion = tlsMinVersion
 	}
 	if flags.TLSExpirationWarningDays > 0 {
 		c.TLS.ExpirationWarningDays = flags.TLSExpirationWarningDays
 	}
+
+	return nil
 }
 
 // Validate validates the server configuration
@@ -544,21 +636,21 @@ func resolvePath(path, baseDir string) (string, error) {
 	return filepath.Join(absBase, path), nil
 }
 
-// parseTLSVersion converts a string TLS version to uint16. Unrecognized
-// values are logged — silently defaulting to TLS 1.2 hid operator typos.
-func parseTLSVersion(version string) uint16 {
+// parseTLSVersion converts a string TLS version to its tls package constant.
+// Unrecognized values are rejected: silently defaulting to TLS 1.2 hid
+// operator typos and could weaken the configured minimum.
+func parseTLSVersion(version string) (uint16, error) {
 	switch strings.ToUpper(version) {
 	case "TLS1.0", "TLS10", "1.0":
-		return 0x0301 // tls.VersionTLS10
+		return 0x0301, nil // tls.VersionTLS10
 	case "TLS1.1", "TLS11", "1.1":
-		return 0x0302 // tls.VersionTLS11
+		return 0x0302, nil // tls.VersionTLS11
 	case "TLS1.2", "TLS12", "1.2":
-		return 0x0303 // tls.VersionTLS12
+		return 0x0303, nil // tls.VersionTLS12
 	case "TLS1.3", "TLS13", "1.3":
-		return 0x0304 // tls.VersionTLS13
+		return 0x0304, nil // tls.VersionTLS13
 	default:
-		log.Printf("Config: unknown TLS min version %q; defaulting to TLS 1.2", version)
-		return 0x0303
+		return 0, fmt.Errorf("invalid --tls-min-version %q: expected one of TLS1.0, TLS1.1, TLS1.2, TLS1.3", version)
 	}
 }
 

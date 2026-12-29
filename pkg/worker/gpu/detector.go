@@ -48,17 +48,40 @@ type Detector struct {
 	// hold Worker startup open: the probe fails and capability detection falls
 	// back to the manual list.
 	nvidiaSMITimeout time.Duration
+	// ffmpegPath is the ffmpeg binary used by ffmpeg-backed probes such as the
+	// QSV health check. Empty defaults to "ffmpeg", which may be a different
+	// binary from the one configured for encoding.
+	ffmpegPath string
+	// probeTimeout bounds platform GPU probes (system_profiler, powershell).
+	// A hung OS query must not hold Worker startup open.
+	probeTimeout time.Duration
 }
 
 // defaultNVIDIASMITimeout bounds the nvidia-smi probe when no override is set.
 const defaultNVIDIASMITimeout = 5 * time.Second
+
+// defaultGPUProbeTimeout bounds the macOS/Windows GPU probes when no override
+// is set.
+const defaultGPUProbeTimeout = 5 * time.Second
 
 // NewDetector creates a new GPU detector.
 func NewDetector() *Detector {
 	return &Detector{
 		sysfsRoot:        "/sys",
 		nvidiaSMITimeout: defaultNVIDIASMITimeout,
+		ffmpegPath:       "ffmpeg",
+		probeTimeout:     defaultGPUProbeTimeout,
 	}
+}
+
+// NewDetectorWithFFmpegPath creates a detector whose ffmpeg-backed probes use
+// ffmpegPath, matching the binary configured for encoding.
+func NewDetectorWithFFmpegPath(ffmpegPath string) *Detector {
+	d := NewDetector()
+	if ffmpegPath != "" {
+		d.ffmpegPath = ffmpegPath
+	}
+	return d
 }
 
 // DetectGPUDevices detects available GPU devices on the current platform.
@@ -144,7 +167,7 @@ func (d *Detector) detectVAAPI() []Device {
 		if vendor == "Intel" {
 			device.Type = DeviceTypeQSV
 			// Verify QSV MFX runtime is functional
-			if healthy, errMsg := CheckQSVHealth(devPath); healthy {
+			if healthy, errMsg := CheckQSVHealth(devPath, d.ffmpegPath); healthy {
 				device.QSVHealthy = true
 			} else {
 				device.QSVHealthy = false
@@ -348,7 +371,10 @@ func (d *Detector) detectMacOS() []Device {
 
 // getMacOSGPUInfo gets GPU information using system_profiler.
 func (d *Detector) getMacOSGPUInfo() (name, vendor string) {
-	cmd := exec.Command("system_profiler", "SPDisplaysDataType")
+	ctx, cancel := d.probeContext()
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "system_profiler", "SPDisplaysDataType")
+	bindProcessGroup(cmd)
 	output, err := cmd.Output()
 	if err != nil {
 		return "", ""
@@ -412,7 +438,10 @@ func (d *Detector) getWindowsGPUInfo() []windowsGPUInfo {
 	// Use PowerShell to query Win32_VideoController
 	psScript := `Get-WmiObject Win32_VideoController | Select-Object Name, VideoProcessor, DriverVersion | ConvertTo-Json -Compress`
 
-	cmd := exec.Command("powershell", "-Command", psScript)
+	ctx, cancel := d.probeContext()
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell", "-Command", psScript)
+	bindProcessGroup(cmd)
 	output, err := cmd.Output()
 	if err != nil {
 		return infos
@@ -509,4 +538,12 @@ func (d *Detector) determineVendorFromName(name string) string {
 // Detect returns all detected GPU devices (convenience function).
 func Detect() []Device {
 	return NewDetector().DetectGPUDevices()
+}
+
+func (d *Detector) probeContext() (context.Context, context.CancelFunc) {
+	timeout := d.probeTimeout
+	if timeout <= 0 {
+		timeout = defaultGPUProbeTimeout
+	}
+	return context.WithTimeout(context.Background(), timeout)
 }
