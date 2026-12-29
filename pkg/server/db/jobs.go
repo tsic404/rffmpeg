@@ -281,14 +281,38 @@ func (d *Database) UpdateJobProgressWithOwner(id, workerID string, progress floa
 // (worker_id write, then queued status) left a pending+worker_id orphan when
 // it failed in between — such a job was invisible to both the scheduler
 // (status=pending scan) and FailStarvedPendingJobs (WHERE worker_id IS NULL),
-// hanging CLI clients forever. Returns ErrJobNotOwned if the job is no longer
-// schedulable (already assigned, or not pending).
+// hanging CLI clients forever.
+//
+// The same statement enforces the worker's capacity: the assignment only
+// succeeds while the worker has fewer active (running + queued) jobs than its
+// MaxConcurrent, falling back to 1 when that is unset. Returns ErrJobNotOwned
+// if the job is no longer schedulable (already assigned, or not pending), and
+// ErrWorkerAtCapacity if the worker is already full.
 func (d *Database) AssignJobToWorker(jobID, workerID string) error {
+	return d.assignJobToWorker(jobID, workerID, 0)
+}
+
+// AssignJobToWorkerWithMaxConcurrency is AssignJobToWorker with an explicit
+// effective capacity limit. The scheduler passes the same resolved limit it
+// used for candidate selection (worker MaxConcurrent, or its configured
+// MaxJobsPerWorker fallback when the worker reports none), so selection and
+// assignment cannot disagree about the cap.
+func (d *Database) AssignJobToWorkerWithMaxConcurrency(jobID, workerID string, maxConcurrent int) error {
+	return d.assignJobToWorker(jobID, workerID, maxConcurrent)
+}
+
+func (d *Database) assignJobToWorker(jobID, workerID string, maxConcurrent int) error {
 	now := time.Now()
 	result, err := d.db.Exec(`
 		UPDATE jobs SET worker_id = ?, assigned_worker = ?, worker_name = (SELECT name FROM workers WHERE id = ?), status = ?, updated_at = ?, claimed_at = ?
 		WHERE id = ? AND status = ? AND worker_id IS NULL
-	`, workerID, workerID, workerID, protocol.JobStatusQueued, now, now, jobID, protocol.JobStatusPending)
+		  AND (
+			SELECT COUNT(*) FROM jobs AS active
+			WHERE active.worker_id = ? AND active.status IN (?, ?)
+		  ) < CASE WHEN ? > 0 THEN ? ELSE COALESCE(NULLIF((SELECT max_concurrent FROM workers WHERE id = ?), 0), 1) END
+	`, workerID, workerID, workerID, protocol.JobStatusQueued, now, now, jobID, protocol.JobStatusPending,
+		workerID, protocol.JobStatusRunning, protocol.JobStatusQueued,
+		maxConcurrent, maxConcurrent, workerID)
 	if err != nil {
 		return fmt.Errorf("failed to assign job to worker: %w", err)
 	}
@@ -298,6 +322,22 @@ func (d *Database) AssignJobToWorker(jobID, workerID string) error {
 		return fmt.Errorf("failed to check rows affected: %w", err)
 	}
 	if rows == 0 {
+		// The conditional UPDATE rejected the assignment either because the
+		// job left pending/unassigned or because the worker is full. Only the
+		// latter is retryable with another worker, so tell them apart.
+		var status protocol.JobStatus
+		var assignedWorker sql.NullString
+		err := d.db.QueryRow(`SELECT status, worker_id FROM jobs WHERE id = ?`, jobID).
+			Scan(&status, &assignedWorker)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return protocol.ErrJobNotOwned
+			}
+			return fmt.Errorf("failed to classify rejected assignment: %w", err)
+		}
+		if status == protocol.JobStatusPending && !assignedWorker.Valid {
+			return protocol.ErrWorkerAtCapacity
+		}
 		return protocol.ErrJobNotOwned
 	}
 	return nil

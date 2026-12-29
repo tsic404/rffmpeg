@@ -23,9 +23,13 @@ var (
 	// it no longer owns (reassigned to another worker after failover, or already
 	// in a terminal state). The stale report must not overwrite the current owner's
 	// result.
-	ErrJobNotOwned       = errors.New("job no longer assigned to this worker")
-	ErrJobNotFound       = errors.New("job not found")
-	ErrJobTerminal       = errors.New("job already in terminal state")
+	ErrJobNotOwned = errors.New("job no longer assigned to this worker")
+	ErrJobNotFound = errors.New("job not found")
+	ErrJobTerminal = errors.New("job already in terminal state")
+	// ErrWorkerAtCapacity is returned when a job's conditional assignment
+	// finds the target worker already running or queued with its maximum
+	// number of concurrent jobs. The job stays pending for another attempt.
+	ErrWorkerAtCapacity  = errors.New("worker at concurrent job capacity")
 	ErrRateLimitExceeded = errors.New("rate limit exceeded")
 
 	// ErrMigrationEventNotFound is returned when a migration event ID is not

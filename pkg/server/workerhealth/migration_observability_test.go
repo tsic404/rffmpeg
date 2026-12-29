@@ -221,6 +221,7 @@ func TestMigrationEventRetryCountPerJobMixedBatch(t *testing.T) {
 	if _, err := database.CreateWorker("worker-1", "w1", protocol.WorkerCapabilities{
 		Encoders:      []string{"libx264"},
 		FFmpegVersion: "6.0",
+		MaxConcurrent: 4,
 	}); err != nil {
 		t.Fatalf("create worker: %v", err)
 	}

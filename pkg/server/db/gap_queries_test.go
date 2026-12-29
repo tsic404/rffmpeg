@@ -18,7 +18,7 @@ func newGapWorker(t *testing.T, database *db.Database, id string, encoders, deco
 		Encoders:      encoders,
 		Decoders:      decoders,
 		FFmpegVersion: "test",
-		MaxConcurrent: 1,
+		MaxConcurrent: 8,
 	})
 	if err != nil {
 		t.Fatalf("CreateWorker(%s): %v", id, err)

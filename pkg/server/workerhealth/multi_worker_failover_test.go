@@ -27,7 +27,7 @@ func TestMultiWorkerFailover_FullFlow(t *testing.T) {
 	workerA, err := database.CreateWorker("worker-a", "gpu-worker", protocol.WorkerCapabilities{
 		Encoders:      []string{"libx264", "h264_nvenc"},
 		FFmpegVersion: "6.0",
-		MaxConcurrent: 2,
+		MaxConcurrent: 4,
 	})
 	if err != nil {
 		t.Fatalf("Failed to create worker-a: %v", err)
