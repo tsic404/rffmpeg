@@ -777,6 +777,7 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 			// judged by planJobOutput — never an absolute path from the job row.
 			outputPath := filepath.Join(jobDir, plannedOutput.target)
 			if !pathutil.Within(jobDir, outputPath) {
+				jobFailed = true
 				w.reportInfraFailure(job.ID, 1,
 					fmt.Sprintf("output path escapes the job workspace: %s", outputPath))
 				return

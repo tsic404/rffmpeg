@@ -203,6 +203,75 @@ func TestRunningUpdateFailureDoesNotAdvanceCounters(t *testing.T) {
 	}
 }
 
+// TestCacheHitWorkspaceEscapeDoesNotAdvanceCounters pins the cache-hit
+// containment reject: when the cached output target resolves outside the job
+// workspace, the job fails and must not advance the completion counters.
+func TestCacheHitWorkspaceEscapeDoesNotAdvanceCounters(t *testing.T) {
+	ffmpegPath, err := writeMockFFmpeg(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := newCounterTestWorker(t, ffmpegPath)
+	mockSrv := newMockJobServer()
+	t.Cleanup(mockSrv.Close)
+	w.client = NewClient(mockSrv.URL, "counter-guard-worker", "")
+
+	prime := protocol.JobInfo{
+		ID:             "counter-hit-escape-prime",
+		InputFiles:     []string{testUploadID("input-001")},
+		Args:           []string{"-i", "<INPUT_FILE>", "-c:v", "libx264"},
+		OutputFilename: "out.mp4",
+	}
+	runJob(t, w, prime)
+	if w.cache.Stats().EntryCount != 1 {
+		t.Fatalf("expected 1 cache entry after prime run, got %d", w.cache.Stats().EntryCount)
+	}
+	jobsBefore, totalBefore := readWorkerCounters(w)
+
+	// The hit path reuses an existing job workspace. A symlink at the output
+	// name resolving outside jobDir trips pathutil.Within before any copy.
+	hit := protocol.JobInfo{
+		ID:             "counter-hit-escape",
+		InputFiles:     []string{testUploadID("input-001")},
+		Args:           []string{"-i", "<INPUT_FILE>", "-c:v", "libx264"},
+		OutputFilename: "out.mp4",
+	}
+	jobDir := filepath.Join(w.tempDir, hit.ID)
+	if err := os.MkdirAll(jobDir, 0o755); err != nil {
+		t.Fatalf("mkdir job dir: %v", err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.mp4")
+	if err := os.WriteFile(outside, []byte("outside"), 0o644); err != nil {
+		t.Fatalf("write outside target: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(jobDir, "out.mp4")); err != nil {
+		t.Fatalf("symlink escaping output: %v", err)
+	}
+
+	// Keep the worker busy so finishing the hit job does not trigger the idle
+	// heartbeat, which zeroes jobsCompleted after reading it for throughput.
+	w.mu.Lock()
+	w.activeJobs["counter-hit-escape-peer"] = func() {}
+	w.mu.Unlock()
+	runJob(t, w, hit)
+	w.mu.Lock()
+	delete(w.activeJobs, "counter-hit-escape-peer")
+	w.mu.Unlock()
+
+	jobsAfter, totalAfter := readWorkerCounters(w)
+	if jobsAfter != jobsBefore {
+		t.Errorf("jobsCompleted advanced on cache-hit workspace escape: got %d, want %d",
+			jobsAfter, jobsBefore)
+	}
+	if totalAfter != totalBefore {
+		t.Errorf("totalJobsCompleted advanced on cache-hit workspace escape: got %d, want %d",
+			totalAfter, totalBefore)
+	}
+	if !strings.Contains(string(mockSrv.lastUpdateBody), "escapes the job workspace") {
+		t.Errorf("expected workspace-escape infra failure report, got %s", mockSrv.lastUpdateBody)
+	}
+}
+
 // TestDownloadFailureDoesNotAdvanceCounters pins the DownloadInput failure
 // return.
 func TestDownloadFailureDoesNotAdvanceCounters(t *testing.T) {
