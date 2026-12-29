@@ -378,7 +378,7 @@ func main() {
 	log.Println("Shutting down server...")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := shutdownServer(ctx, srv, h.GetWSHub(), jobScheduler, workerMonitor); err != nil {
+	if err := shutdownServer(ctx, srv, h.GetWSHub(), jobScheduler, workerMonitor, chunkHandler); err != nil {
 		// Keep going: the deferred closes below (WebSocket hub is already
 		// closed by shutdownServer, access log, database, input cleaner) must
 		// run. A fatal exit here would skip them and lose buffered writes.
@@ -418,24 +418,34 @@ type closer interface {
 	Close()
 }
 
+// chunkShutdowner is the graceful-stop half of the chunk upload handler.
+type chunkShutdowner interface {
+	Shutdown()
+}
+
 // shutdownServer drains the server in a deliberate order:
 //
 //  1. http.Server.Shutdown stops accepting requests and waits for in-flight
 //     handlers, so no new job is submitted while the rest is torn down.
-//  2. The WebSocket hub closes its connections — they are hijacked and
+//  2. The chunk upload handler stops its periodic cleaner and waits for
+//     pending cleanup goroutines. This runs after the HTTP drain so no
+//     handler can still register cleanup work, and before the deferred
+//     database close.
+//  3. The WebSocket hub closes its connections — they are hijacked and
 //     therefore invisible to http.Server.Shutdown — and stops accepting new
 //     ones.
-//  3. The scheduler stops dispatching.
-//  4. The worker-health monitor stops, after which the deferred database and
+//  4. The scheduler stops dispatching.
+//  5. The worker-health monitor stops, after which the deferred database and
 //     access-log closes run.
 //
 // It returns the HTTP shutdown error instead of exiting, so a drain timeout
 // still reaches the normal cleanup path.
-func shutdownServer(ctx context.Context, srv httpDrainer, hub closer, scheduler, monitor stopper) error {
+func shutdownServer(ctx context.Context, srv httpDrainer, hub closer, scheduler, monitor stopper, chunks chunkShutdowner) error {
 	var firstErr error
 	if err := srv.Shutdown(ctx); err != nil {
 		firstErr = fmt.Errorf("http shutdown: %w", err)
 	}
+	chunks.Shutdown()
 	hub.Close()
 	scheduler.Stop()
 	monitor.Stop()

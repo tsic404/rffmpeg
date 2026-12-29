@@ -58,15 +58,17 @@ type chunkStorage interface {
 
 // ChunkUploadHandler handles chunked file uploads
 type ChunkUploadHandler struct {
-	db           *db.Database
-	storage      chunkStorage
-	chunkSize    int64
-	authToken    string        // Non-empty when auth is configured
-	semaphore    chan struct{} // For concurrent upload control
-	sessionLocks *sessionLock  // Serializes completion per upload session
-	cleanupOnce  sync.Once
-	wg           sync.WaitGroup // Tracks async cleanup goroutines
-	done         chan struct{}  // Signals shutdown to background goroutines
+	db            *db.Database
+	storage       chunkStorage
+	chunkSize     int64
+	authToken     string        // Non-empty when auth is configured
+	semaphore     chan struct{} // For concurrent upload control
+	sessionLocks  *sessionLock  // Serializes completion per upload session
+	cleanupOnce   sync.Once
+	cleanupMu     sync.Mutex     // Serializes cleanup registration with Shutdown's closing barrier
+	cleanupClosed bool           // Set by Shutdown; refuses cleanup that could outlive the database
+	wg            sync.WaitGroup // Tracks async cleanup goroutines
+	done          chan struct{}  // Signals shutdown to background goroutines
 }
 
 // sessionLock hands out one mutex per upload session. Completion holds it for
@@ -128,7 +130,7 @@ func NewChunkUploadHandler(database *db.Database, store *storage.Storage, chunkS
 	}
 
 	// Start cleanup routine
-	go panicguard.Guard("chunk upload session cleaner", h.cleanupExpiredSessions)
+	h.startCleanup("chunk upload session cleaner", h.cleanupExpiredSessions)
 
 	return h
 }
@@ -157,9 +159,46 @@ func (h *ChunkUploadHandler) validateAuthToken(w http.ResponseWriter, r *http.Re
 // Safe to call multiple times.
 func (h *ChunkUploadHandler) Shutdown() {
 	h.cleanupOnce.Do(func() {
+		h.cleanupMu.Lock()
+		h.cleanupClosed = true
 		close(h.done)
+		h.cleanupMu.Unlock()
 	})
 	h.wg.Wait()
+}
+
+// startCleanup registers fn with the handler wait group unless shutdown has
+// already begun. Shutdown takes the same lock before Wait, so an in-flight
+// request cannot add to the WaitGroup after Wait has returned and start work
+// against a closing database.
+func (h *ChunkUploadHandler) startCleanup(name string, fn func()) bool {
+	h.cleanupMu.Lock()
+	if h.cleanupClosed {
+		h.cleanupMu.Unlock()
+		return false
+	}
+	h.wg.Add(1)
+	h.cleanupMu.Unlock()
+
+	go panicguard.Guard(name, func() {
+		defer h.wg.Done()
+		fn()
+	})
+	return true
+}
+
+// cleanupUploadChunks removes a session's chunk files and chunk rows. The
+// directory goes first so a failure leaves the rows behind as the marker the
+// periodic sweep retries; deleting rows first would orphan files with nothing
+// left to find them.
+func (h *ChunkUploadHandler) cleanupUploadChunks(uploadID string) {
+	if err := h.storage.DeleteChunkDirectory(uploadID); err != nil {
+		log.Printf("Warning: failed to clean up chunks for upload %s: %v", uploadID, err)
+		return
+	}
+	if err := h.db.DeleteUploadChunks(uploadID); err != nil {
+		log.Printf("Warning: failed to delete chunk records for upload %s: %v", uploadID, err)
+	}
 }
 
 // InitChunkUpload initializes a new chunked upload session
@@ -776,16 +815,11 @@ func (h *ChunkUploadHandler) CompleteChunkUpload(w http.ResponseWriter, r *http.
 	}
 
 	// Clean up chunks asynchronously
-	h.wg.Add(1)
-	go panicguard.Guard("chunk upload cleanup", func() {
-		defer h.wg.Done()
-		if err := h.storage.DeleteChunkDirectory(uploadID); err != nil {
-			log.Printf("Warning: failed to clean up chunks for upload %s: %v", uploadID, err)
-		}
-		if err := h.db.DeleteUploadChunks(uploadID); err != nil {
-			log.Printf("Warning: failed to delete chunk records for upload %s: %v", uploadID, err)
-		}
-	})
+	if !h.startCleanup("chunk upload cleanup", func() {
+		h.cleanupUploadChunks(uploadID)
+	}) {
+		log.Printf("Warning: skipped chunk cleanup for upload %s: handler is shutting down", uploadID)
+	}
 
 	writeJSON(w, http.StatusOK, protocol.ChunkUploadCompleteResponse{
 		FileID:  fileID,
@@ -830,10 +864,11 @@ func (h *ChunkUploadHandler) CancelChunkUpload(w http.ResponseWriter, r *http.Re
 	}
 
 	// Clean up chunks
-	go panicguard.Guard("chunk upload cancel cleanup", func() {
-		h.storage.DeleteChunkDirectory(uploadID)
-		h.db.DeleteUploadChunks(uploadID)
-	})
+	if !h.startCleanup("chunk upload cancel cleanup", func() {
+		h.cleanupUploadChunks(uploadID)
+	}) {
+		log.Printf("Warning: skipped cancel cleanup for upload %s: handler is shutting down", uploadID)
+	}
 
 	writeJSON(w, http.StatusOK, map[string]string{
 		"message": "Upload session cancelled",
@@ -881,6 +916,15 @@ func (h *ChunkUploadHandler) cleanupExpiredSessionsOnce() {
 		if err := h.db.DeleteUploadSession(uploadID); err != nil {
 			log.Printf("Warning: failed to delete expired upload session %s: %v", uploadID, err)
 		}
+	}
+
+	terminalIDs, err := h.db.GetTerminalUploadSessionIDsWithChunks()
+	if err != nil {
+		log.Printf("Warning: failed to list terminal upload sessions with chunks: %v", err)
+		return
+	}
+	for _, uploadID := range terminalIDs {
+		h.cleanupUploadChunks(uploadID)
 	}
 }
 
@@ -943,9 +987,11 @@ func (h *ChunkUploadHandler) UploadFileFromReader(filename string, fileSize int6
 		return "", err
 	}
 
-	go panicguard.Guard("chunk upload assembly cleanup", func() {
-		h.storage.DeleteChunkDirectory(session.ID)
-	})
+	if !h.startCleanup("chunk upload assembly cleanup", func() {
+		h.cleanupUploadChunks(session.ID)
+	}) {
+		log.Printf("Warning: skipped assembly cleanup for upload %s: handler is shutting down", session.ID)
+	}
 
 	return checksum, nil
 }
