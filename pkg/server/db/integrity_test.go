@@ -51,7 +51,7 @@ func createNJobs(t *testing.T, d *db.Database, n int) []*db.Job {
 func mustCreateWorkers(t *testing.T, d *db.Database, ids ...string) {
 	t.Helper()
 	for _, id := range ids {
-		if _, err := d.CreateWorker(id, id, protocol.WorkerCapabilities{}); err != nil {
+		if _, err := d.CreateWorker(id, id, protocol.WorkerCapabilities{MaxConcurrent: 8}); err != nil {
 			t.Fatalf("CreateWorker %s: %v", id, err)
 		}
 	}

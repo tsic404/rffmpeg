@@ -82,6 +82,7 @@ func TestMonitorJobMigration(t *testing.T) {
 	_, err := database.CreateWorker("worker-1", "test-worker", protocol.WorkerCapabilities{
 		Encoders:      []string{"libx264"},
 		FFmpegVersion: "6.0",
+		MaxConcurrent: 4,
 	})
 	if err != nil {
 		t.Fatalf("Failed to create worker: %v", err)
@@ -870,6 +871,7 @@ func TestMultiWorkerJobMigration(t *testing.T) {
 		_, err := database.CreateWorker(w.id, w.name, protocol.WorkerCapabilities{
 			Encoders:      []string{"libx264"},
 			FFmpegVersion: "6.0",
+			MaxConcurrent: 4,
 		})
 		if err != nil {
 			t.Fatalf("Failed to create worker %s: %v", w.id, err)
@@ -1051,6 +1053,7 @@ func TestMultiWorkerMixedJobStates(t *testing.T) {
 		_, err := database.CreateWorker(w.id, w.name, protocol.WorkerCapabilities{
 			Encoders:      []string{"libx264"},
 			FFmpegVersion: "6.0",
+			MaxConcurrent: 4,
 		})
 		if err != nil {
 			t.Fatalf("Failed to create worker %s: %v", w.id, err)

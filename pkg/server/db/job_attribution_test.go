@@ -19,7 +19,7 @@ func TestJobAttributionPersisted(t *testing.T) {
 	worker, err := database.CreateWorker("", "gpu-worker-1", protocol.WorkerCapabilities{
 		Encoders:      []string{"libx264"},
 		FFmpegVersion: "6.0",
-		MaxConcurrent: 1,
+		MaxConcurrent: 8,
 	})
 	if err != nil {
 		t.Fatalf("CreateWorker: %v", err)

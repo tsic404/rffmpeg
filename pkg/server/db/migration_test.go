@@ -276,6 +276,7 @@ func TestMigrateJobsFromWorker(t *testing.T) {
 	_, err := db.CreateWorker("worker-1", "test-worker", protocol.WorkerCapabilities{
 		Encoders:      []string{"libx264"},
 		FFmpegVersion: "6.0",
+		MaxConcurrent: 4,
 	})
 	if err != nil {
 		t.Fatalf("Failed to create worker: %v", err)

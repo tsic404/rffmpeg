@@ -329,6 +329,70 @@ func (s *Scheduler) scheduleJob(job *db.Job) bool {
 	// Extract the requested encoder from job args
 	requestedEncoder := ExtractEncoderFromArgs(job.Args)
 
+	// A worker whose capacity was taken by a concurrent dispatch between
+	// selection and assignment is excluded so the next candidate can be tried.
+	excluded := make(map[string]bool)
+
+	for {
+		bestWorker, usedFallbackEncoder := s.selectWorkerForJob(job.ID, requestedEncoder, excluded)
+		if bestWorker == nil {
+			return false
+		}
+
+		maxJobs := bestWorker.MaxConcurrent
+		if maxJobs <= 0 {
+			maxJobs = s.config.MaxJobsPerWorker
+		}
+		// Assign the job atomically: one statement sets worker_id and flips the
+		// status to queued, eliminating the two-step pending+worker_id orphan
+		// window (a failure in between left the job invisible to both the
+		// scheduler scan and the starvation fallback). The same statement
+		// enforces the worker's capacity, so concurrent ticks cannot push a
+		// worker past maxJobs.
+		err := s.db.AssignJobToWorkerWithMaxConcurrency(job.ID, bestWorker.ID, maxJobs)
+		if err != nil {
+			if errors.Is(err, protocol.ErrJobNotOwned) {
+				// Another path (pull or another scheduler) assigned it first;
+				// not an error.
+				return true
+			}
+			if errors.Is(err, protocol.ErrWorkerAtCapacity) {
+				// The candidate snapshot went stale before the conditional
+				// update; try another worker, or skip this tick when none
+				// remains.
+				log.Printf("Scheduler: Worker %s at capacity; reselecting for job %s", bestWorker.ID, job.ID)
+				excluded[bestWorker.ID] = true
+				continue
+			}
+			log.Printf("Scheduler: Failed to assign job %s to worker %s: %v", job.ID, bestWorker.ID, err)
+			return false
+		}
+
+		// write back the migration target so a migrated job's chain
+		// (source → target) is resolvable from migration_events alone. Best-effort
+		// audit write: assignment already succeeded, so a failure is logged, not
+		// surfaced.
+		if err := s.db.RecordMigrationTarget(job.ID, bestWorker.ID, bestWorker.Name); err != nil {
+			log.Printf("Scheduler: Failed to record migration target for job %s: %v", job.ID, err)
+		}
+
+		if requestedEncoder != "" {
+			if usedFallbackEncoder != "" {
+				log.Printf("Scheduler: Assigned job %s (fallback: %s -> %s) to worker %s", job.ID, requestedEncoder, usedFallbackEncoder, bestWorker.ID)
+			} else {
+				log.Printf("Scheduler: Assigned job %s (encoder: %s) to worker %s", job.ID, requestedEncoder, bestWorker.ID)
+			}
+		} else {
+			log.Printf("Scheduler: Assigned job %s to worker %s", job.ID, bestWorker.ID)
+		}
+
+		return true
+	}
+}
+
+// selectWorkerForJob picks the best worker for a job among those not in
+// excluded, preserving the encoder matching and fallback rules.
+func (s *Scheduler) selectWorkerForJob(jobID, requestedEncoder string, excluded map[string]bool) (*db.Worker, string) {
 	var bestWorker *db.Worker
 	var usedFallbackEncoder string // Tracks which fallback encoder was used, if any
 
@@ -339,23 +403,23 @@ func (s *Scheduler) scheduleJob(job *db.Job) bool {
 			log.Printf("Scheduler: Failed to get workers by encoder %s: %v", requestedEncoder, err)
 			// Fall back to regular scheduling
 		} else if len(workers) > 0 {
-			bestWorker = s.selectBestWorker(workers)
+			bestWorker = s.selectBestWorker(filterExcludedWorkers(workers, excluded))
 			if bestWorker != nil {
 				log.Printf("Scheduler: Job %s requests encoder %s, found worker %s with capability",
-					job.ID, requestedEncoder, bestWorker.ID)
+					jobID, requestedEncoder, bestWorker.ID)
 			} else {
 				log.Printf("Scheduler: Job %s requests encoder %s, but no workers have capacity",
-					job.ID, requestedEncoder)
+					jobID, requestedEncoder)
 			}
 		} else {
 			log.Printf("Scheduler: Job %s requests encoder %s, but no idle workers have this capability",
-				job.ID, requestedEncoder)
+				jobID, requestedEncoder)
 
 			// Try encoder fallback within the same codec family
-			bestWorker, usedFallbackEncoder = s.tryEncoderFallback(job.ID, requestedEncoder)
+			bestWorker, usedFallbackEncoder = s.tryEncoderFallback(jobID, requestedEncoder, excluded)
 			if bestWorker != nil {
 				log.Printf("Scheduler: Job %s falling back from %s to encoder %s on worker %s",
-					job.ID, requestedEncoder, usedFallbackEncoder, bestWorker.ID)
+					jobID, requestedEncoder, usedFallbackEncoder, bestWorker.ID)
 			}
 		}
 	}
@@ -369,47 +433,26 @@ func (s *Scheduler) scheduleJob(job *db.Job) bool {
 		workers, err := s.db.GetIdleWorkersWithJobCount(s.config.HeartbeatFreshness)
 		if err != nil {
 			log.Printf("Scheduler: Failed to get idle workers: %v", err)
-			return false
+			return nil, ""
 		}
-		bestWorker = s.selectBestWorker(workers)
+		bestWorker = s.selectBestWorker(filterExcludedWorkers(workers, excluded))
 	}
 
-	if bestWorker == nil {
-		return false
+	return bestWorker, usedFallbackEncoder
+}
+
+// filterExcludedWorkers drops workers already tried for the current job.
+func filterExcludedWorkers(workers []db.WorkerWithJobCount, excluded map[string]bool) []db.WorkerWithJobCount {
+	if len(excluded) == 0 {
+		return workers
 	}
-	// Assign the job atomically: one statement sets worker_id and flips the
-	// status to queued, eliminating the two-step pending+worker_id orphan
-	// window (a failure in between left the job invisible to both the
-	// scheduler scan and the starvation fallback).
-	err := s.db.AssignJobToWorker(job.ID, bestWorker.ID)
-	if err != nil {
-		if errors.Is(err, protocol.ErrJobNotOwned) {
-			// Another path (pull) assigned it first; not an error.
-			return true
+	filtered := make([]db.WorkerWithJobCount, 0, len(workers))
+	for _, w := range workers {
+		if !excluded[w.Worker.ID] {
+			filtered = append(filtered, w)
 		}
-		log.Printf("Scheduler: Failed to assign job %s to worker %s: %v", job.ID, bestWorker.ID, err)
-		return false
 	}
-
-	// write back the migration target so a migrated job's chain
-	// (source → target) is resolvable from migration_events alone. Best-effort
-	// audit write: assignment already succeeded, so a failure is logged, not
-	// surfaced.
-	if err := s.db.RecordMigrationTarget(job.ID, bestWorker.ID, bestWorker.Name); err != nil {
-		log.Printf("Scheduler: Failed to record migration target for job %s: %v", job.ID, err)
-	}
-
-	if requestedEncoder != "" {
-		if usedFallbackEncoder != "" {
-			log.Printf("Scheduler: Assigned job %s (fallback: %s -> %s) to worker %s", job.ID, requestedEncoder, usedFallbackEncoder, bestWorker.ID)
-		} else {
-			log.Printf("Scheduler: Assigned job %s (encoder: %s) to worker %s", job.ID, requestedEncoder, bestWorker.ID)
-		}
-	} else {
-		log.Printf("Scheduler: Assigned job %s to worker %s", job.ID, bestWorker.ID)
-	}
-
-	return true
+	return filtered
 }
 
 // selectBestWorker picks the worker with the most spare capacity (active jobs
@@ -444,7 +487,7 @@ func (s *Scheduler) selectBestWorker(workers []db.WorkerWithJobCount) *db.Worker
 
 // tryEncoderFallback attempts to find a worker with a compatible encoder in the same codec family.
 // Returns the worker and the fallback encoder name if found, or nil and empty string if not.
-func (s *Scheduler) tryEncoderFallback(jobID, requestedEncoder string) (*db.Worker, string) {
+func (s *Scheduler) tryEncoderFallback(jobID, requestedEncoder string, excluded map[string]bool) (*db.Worker, string) {
 	// Get the codec family for the requested encoder
 	codecFamily := GetCodecFamily(requestedEncoder)
 	if codecFamily == "" {
@@ -474,6 +517,7 @@ func (s *Scheduler) tryEncoderFallback(jobID, requestedEncoder string) (*db.Work
 			continue
 		}
 
+		workers = filterExcludedWorkers(workers, excluded)
 		if len(workers) == 0 {
 			continue
 		}

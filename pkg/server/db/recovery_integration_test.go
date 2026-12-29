@@ -20,6 +20,7 @@ func TestServerRestartRecovery_FullFlow(t *testing.T) {
 	caps := protocol.WorkerCapabilities{
 		Encoders:      []string{"libx264", "h264_nvenc"},
 		FFmpegVersion: "6.0",
+		MaxConcurrent: 8,
 	}
 
 	// Create 3 workers (simulating a 3-node cluster)
@@ -34,6 +35,7 @@ func TestServerRestartRecovery_FullFlow(t *testing.T) {
 	worker3, err := database.CreateWorker("", "cpu-worker", protocol.WorkerCapabilities{
 		Encoders:      []string{"libx264"},
 		FFmpegVersion: "6.0",
+		MaxConcurrent: 8,
 	})
 	if err != nil {
 		t.Fatalf("Failed to create worker3: %v", err)
