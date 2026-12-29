@@ -2329,7 +2329,8 @@ func (w *Worker) validateDirectOutputPath(path string) *directPathViolation {
 	// The target's own resolution runs before the membership judgement so a
 	// broken link or a missing parent reports its actual cause instead of
 	// being folded into an out-of-space verdict.
-	if _, err := resolveOutputRealPath(path); err != nil {
+	resolved, err := resolveOutputRealPath(path)
+	if err != nil {
 		switch {
 		case errors.Is(err, errOutputParentNotExist):
 			return &directPathViolation{
@@ -2348,7 +2349,9 @@ func (w *Worker) validateDirectOutputPath(path string) *directPathViolation {
 			}
 		}
 	}
-	if !space.Contains(path) {
+	// Membership is judged on the resolved target so a link whose real
+	// destination sits outside the space cannot pass on its literal location.
+	if !space.Contains(resolved) {
 		return &directPathViolation{
 			msg:      fmt.Sprintf("pass-through target is outside the declared shared filesystem space: %s", path),
 			details:  "path is outside the declared shared filesystem space",
