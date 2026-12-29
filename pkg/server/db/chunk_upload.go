@@ -278,6 +278,38 @@ func (d *Database) GetExpiredUploadSessionIDs() ([]string, error) {
 	return ids, nil
 }
 
+// GetTerminalUploadSessionIDsWithChunks returns completed or cancelled
+// sessions that still have chunk rows. Cleanup deletes the chunk directory
+// before its rows, so leftover rows mark a cleanup skipped during shutdown or
+// interrupted by a storage failure and are what the periodic sweep retries.
+func (d *Database) GetTerminalUploadSessionIDsWithChunks() ([]string, error) {
+	rows, err := d.db.Query(`
+		SELECT s.id FROM upload_sessions s
+		WHERE s.status IN (?, ?)
+		  AND EXISTS (SELECT 1 FROM upload_chunks c WHERE c.upload_id = s.id)
+	`, protocol.UploadSessionStatusCompleted, protocol.UploadSessionStatusCancelled)
+
+	if err != nil {
+		return nil, fmt.Errorf("failed to query terminal upload sessions with chunks: %w", err)
+	}
+	defer rows.Close()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("failed to scan terminal upload session: %w", err)
+		}
+		ids = append(ids, id)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating terminal upload sessions: %w", err)
+	}
+
+	return ids, nil
+}
+
 // DeleteUploadSession removes an upload session and its chunks
 func (d *Database) DeleteUploadSession(id string) error {
 	_, err := d.db.Exec(`DELETE FROM upload_sessions WHERE id = ?`, id)
