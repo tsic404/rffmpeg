@@ -195,12 +195,21 @@ func (h *Hub) Run() {
 
 // Register registers a client with the hub
 func (h *Hub) Register(client *Client) {
-	h.register <- client
+	select {
+	case h.register <- client:
+	case <-time.After(hubSendTimeout):
+		log.Printf("WebSocket hub not accepting registrations (loop stalled or stopped); closing client for job %s", client.jobID)
+		client.Close()
+	}
 }
 
 // Unregister unregisters a client from the hub
 func (h *Hub) Unregister(client *Client) {
-	h.unregister <- client
+	select {
+	case h.unregister <- client:
+	case <-time.After(hubSendTimeout):
+		log.Printf("WebSocket hub not accepting unregistrations (loop stalled or stopped); dropped unregister for job %s", client.jobID)
+	}
 }
 
 // Close stops accepting clients and closes every live connection. WebSocket
