@@ -176,6 +176,69 @@ func TestValidateDirectOutputPathRejectsSymlinkEscape(t *testing.T) {
 	}
 }
 
+// TestValidateDirectOutputPathRejectsFinalSymlinkToOutside covers an existing
+// final component: a file inside the space that is a symlink whose target lives
+// outside it. The link's own path is inside, so only judging membership on the
+// resolved path rejects it.
+func TestValidateDirectOutputPathRejectsFinalSymlinkToOutside(t *testing.T) {
+	base := t.TempDir()
+	inside := filepath.Join(base, "media")
+	outside := filepath.Join(base, "secret")
+	if err := os.MkdirAll(inside, 0755); err != nil {
+		t.Fatalf("mkdir inside: %v", err)
+	}
+	if err := os.MkdirAll(outside, 0755); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	real := filepath.Join(outside, "existing.mp4")
+	if err := os.WriteFile(real, []byte("x"), 0644); err != nil {
+		t.Fatalf("write real file: %v", err)
+	}
+	link := filepath.Join(inside, "out.mp4")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	w := &Worker{sharedFS: pathutil.NewSpace(inside)}
+	v := w.validateDirectOutputPath(link)
+	if v == nil {
+		t.Fatal("validateDirectOutputPath allowed a final symlink resolving outside the space, want violation")
+	}
+	if !v.boundary {
+		t.Errorf("boundary = false, want true (resolved target left the declared space)")
+	}
+	if !strings.Contains(v.details, "outside the declared shared filesystem space") {
+		t.Errorf("details = %q, want an out-of-space judgement", v.details)
+	}
+}
+
+// TestValidateDirectOutputPathAllowsInSpaceTargets locks the allowed side of
+// the same rule: a fresh target under the space and a link that resolves
+// inside it both pass, so resolved-path membership does not narrow valid
+// writes.
+func TestValidateDirectOutputPathAllowsInSpaceTargets(t *testing.T) {
+	base := t.TempDir()
+	inside := filepath.Join(base, "media")
+	if err := os.MkdirAll(inside, 0755); err != nil {
+		t.Fatalf("mkdir inside: %v", err)
+	}
+	real := filepath.Join(inside, "existing.mp4")
+	if err := os.WriteFile(real, []byte("x"), 0644); err != nil {
+		t.Fatalf("write real file: %v", err)
+	}
+	link := filepath.Join(inside, "link.mp4")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	w := &Worker{sharedFS: pathutil.NewSpace(inside)}
+	for _, output := range []string{filepath.Join(inside, "new.mp4"), link} {
+		if v := w.validateDirectOutputPath(output); v != nil {
+			t.Errorf("validateDirectOutputPath(%q) = %+v, want nil", output, v)
+		}
+	}
+}
+
 func TestValidateDirectOutputPathParentDirDoesNotExist(t *testing.T) {
 	base := t.TempDir()
 	allowed := filepath.Join(base, "allowed")
