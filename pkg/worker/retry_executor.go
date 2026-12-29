@@ -682,10 +682,14 @@ func retryArgsFor(args []string, target string, caps *rewrite.HardwareCapabiliti
 	}
 	if strings.HasSuffix(target, "_qsv") {
 		// -init_hw_device is a global option and must precede the input; the
-		// per-file qsv_device option goes before the output path.
-		result = rewrite.InsertBeforeOutputPath(result, deviceParams[2:])
-		prepend := append([]string{}, deviceParams[:2]...)
-		result = append(prepend, result...)
+		// per-file qsv_device option goes before the output path. Without a
+		// proven node there are no device parameters to insert; a partial pair
+		// would corrupt the arguments and mask the real failure as a crash.
+		if len(deviceParams) >= 4 {
+			result = rewrite.InsertBeforeOutputPath(result, deviceParams[2:])
+			prepend := append([]string{}, deviceParams[:2]...)
+			result = append(prepend, result...)
+		}
 	} else if len(deviceParams) > 0 {
 		result = rewrite.InsertBeforeOutputPath(result, deviceParams)
 	}
