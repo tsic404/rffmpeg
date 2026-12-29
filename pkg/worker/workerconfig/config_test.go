@@ -671,6 +671,55 @@ func TestMerge_InvalidNumericEnvKeepsFileValue(t *testing.T) {
 	}
 }
 
+func TestParseIntRejectsTrailingCharacters(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   string
+		want    int
+		wantErr bool
+	}{
+		{"valid integer", "5", 5, false},
+		{"trailing letters", "5abc", 0, true},
+		{"letters only", "abc", 0, true},
+		{"empty", "", 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseInt(tc.input)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("parseInt(%q) error = %v, wantErr %v", tc.input, err, tc.wantErr)
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Errorf("parseInt(%q) = %d, want %d", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMerge_TrailingGarbageNumericEnvKeepsFileValue(t *testing.T) {
+	// fmt.Sscanf("%d") accepted "5abc" as 5 and marked the env var as an
+	// explicit override; a value with trailing garbage must not win over the
+	// config file.
+	cases := []string{envMaxConcurrent, envCacheMaxSizeMB, envRetryMaxRetries}
+	for _, envName := range cases {
+		t.Run(envName, func(t *testing.T) {
+			t.Setenv(envName, "5abc")
+			fileConfig := &Config{
+				MaxConcurrent:   3,
+				CacheMaxSizeMB:  1024,
+				RetryMaxRetries: 2,
+			}
+
+			merged := Merge(fileConfig, LoadFromEnv())
+
+			if merged.MaxConcurrent != 3 || merged.CacheMaxSizeMB != 1024 || merged.RetryMaxRetries != 2 {
+				t.Errorf("merged = {MaxConcurrent:%d CacheMaxSizeMB:%d RetryMaxRetries:%d}, want file values {3 1024 2}",
+					merged.MaxConcurrent, merged.CacheMaxSizeMB, merged.RetryMaxRetries)
+			}
+		})
+	}
+}
+
 func TestMerge_EnvExplicitDefaultOverridesFile(t *testing.T) {
 	// deliberate semantics change: an env var explicitly set to the
 	// default value counts as an explicit override under the setKeys contract,

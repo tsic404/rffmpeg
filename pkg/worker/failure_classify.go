@@ -3,6 +3,7 @@ package worker
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"syscall"
 
@@ -127,17 +128,20 @@ func isDiskFull(stderr string) bool {
 	return false
 }
 
+// oomKillPatterns match OOM-kill indicators as words or phrases: a bare
+// substring match misreads ordinary output containing "oom" (Zoom, Room) and
+// other signal kills (Killed signal 11) as an OOM kill.
+var oomKillPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\bout of memory\b`),
+	regexp.MustCompile(`(?i)\boom\b`),
+	regexp.MustCompile(`(?i)\bcannot allocate memory\b`),
+	regexp.MustCompile(`(?i)\bkilled signal 9\b`),
+}
+
 // isOOMKill checks stderr for out-of-memory kill indicators.
 func isOOMKill(stderr string) bool {
-	patterns := []string{
-		"out of memory",
-		"Out of memory",
-		"OOM",
-		"Cannot allocate memory",
-		"Killed signal", // e.g. "Killed signal 9 (SIGKILL)"
-	}
-	for _, p := range patterns {
-		if strings.Contains(stderr, p) {
+	for _, p := range oomKillPatterns {
+		if p.MatchString(stderr) {
 			return true
 		}
 	}
