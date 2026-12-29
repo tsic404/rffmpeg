@@ -159,6 +159,21 @@ func (s *Storage) GetFilePath(fileID string) string {
 	return filepath.Join(s.baseDir, "files", fileID)
 }
 
+// PublishFile renames a completed temporary file to its content-hash path and
+// fsyncs the files directory. The rename is only durable once the directory
+// entry is on disk; without the directory sync a crash can leave the file ID
+// returned to the client without the published file.
+func (s *Storage) PublishFile(tmpPath, fileID string) (string, error) {
+	finalPath := s.GetFilePath(fileID)
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return "", fmt.Errorf("failed to rename file: %w", err)
+	}
+	if err := syncDir(filepath.Dir(finalPath)); err != nil {
+		return "", fmt.Errorf("failed to sync files directory: %w", err)
+	}
+	return finalPath, nil
+}
+
 // fileIDPattern restricts file IDs to lowercase hex SHA256 hashes (64 chars).
 // File IDs are content hashes; anything else (e.g. "../..", empty, path
 // separators) must never reach GetFilePath/OpenFile/DeleteFile.

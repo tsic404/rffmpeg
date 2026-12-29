@@ -103,8 +103,10 @@ func (s *Storage) SaveChunk(uploadID string, chunkIndex int, reader io.Reader) (
 	return chunkPath, size, checksum, nil
 }
 
-// syncDir fsyncs a directory so a completed rename survives a crash.
-func syncDir(dir string) error {
+// syncDir fsyncs a directory so a completed rename survives a crash. It is a
+// variable so tests can simulate a sync failure that a real filesystem cannot
+// reproduce portably.
+var syncDir = func(dir string) error {
 	handle, err := os.Open(dir)
 	if err != nil {
 		return err
@@ -244,12 +246,21 @@ func (s *Storage) AssembleChunks(uploadID string, totalChunks int, chunkSize, fi
 	return tmpPath, totalSize, checksum, nil
 }
 
+// assembledFile is the destination of assembleChunksInto. Sync is required
+// because the caller renames the file into its published path right after
+// assembly, and an unsynced rename can surface as a zero-length file.
+type assembledFile interface {
+	io.Writer
+	Sync() error
+	Close() error
+}
+
 // assembleChunksInto copies the ordered chunk files into dst and closes it,
-// computing the total size and SHA256 checksum. The close error is captured
-// explicitly (not deferred) because delayed-allocation and NFS filesystems can
-// report ENOSPC only at flush/close time; discarding it would return success
-// on a truncated file.
-func assembleChunksInto(dst io.WriteCloser, sources []chunkSource) (int64, string, error) {
+// computing the total size and SHA256 checksum. The file is fsynced before
+// being closed, and the close error is captured explicitly (not deferred)
+// because delayed-allocation and NFS filesystems can report ENOSPC only at
+// flush/close time; discarding it would return success on a truncated file.
+func assembleChunksInto(dst assembledFile, sources []chunkSource) (int64, string, error) {
 	hash := sha256.New()
 	writer := io.MultiWriter(dst, hash)
 	var totalSize int64
@@ -277,6 +288,12 @@ func assembleChunksInto(dst io.WriteCloser, sources []chunkSource) (int64, strin
 		totalSize += size
 	}
 
+	// fsync before close and before the caller's rename: renaming an unsynced
+	// file can leave a zero-length or truncated final file after a crash.
+	if err := dst.Sync(); err != nil {
+		dst.Close()
+		return 0, "", fmt.Errorf("failed to sync assembled file: %w", err)
+	}
 	if err := dst.Close(); err != nil {
 		return 0, "", fmt.Errorf("failed to close assembled file: %w", err)
 	}

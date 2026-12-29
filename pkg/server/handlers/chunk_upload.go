@@ -51,6 +51,7 @@ type chunkStorage interface {
 	DeleteChunk(uploadID string, chunkIndex int) error
 	AssembleChunks(uploadID string, totalChunks int, chunkSize, fileSize int64) (string, int64, string, error)
 	GetFilePath(fileID string) string
+	PublishFile(tmpPath, fileID string) (string, error)
 	DeleteFile(fileID string) error
 	DeleteChunkDirectory(uploadID string) error
 }
@@ -730,7 +731,7 @@ func (h *ChunkUploadHandler) CompleteChunkUpload(w http.ResponseWriter, r *http.
 		// The same content is already stored: drop the duplicate temp copy.
 		os.Remove(filePath)
 	} else if os.IsNotExist(statErr) {
-		if err := os.Rename(filePath, finalPath); err != nil {
+		if _, err := h.storage.PublishFile(filePath, fileID); err != nil {
 			os.Remove(filePath)
 			reopenAfterFailure()
 			writeError(w, http.StatusInternalServerError, protocol.NewProtocolError(
@@ -928,8 +929,8 @@ func (h *ChunkUploadHandler) UploadFileFromReader(filename string, fileSize int6
 	if err != nil {
 		return "", err
 	}
-	finalPath := h.storage.GetFilePath(checksum)
-	if err := os.Rename(tmpPath, finalPath); err != nil {
+	finalPath, err := h.storage.PublishFile(tmpPath, checksum)
+	if err != nil {
 		os.Remove(tmpPath)
 		return "", err
 	}
