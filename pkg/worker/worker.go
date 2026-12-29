@@ -2007,6 +2007,15 @@ func (w *Worker) processProbeJob(ctx context.Context, job protocol.JobInfo) {
 
 	// Create job-specific temp directory
 	jobDir := filepath.Join(w.tempDir, job.ID)
+	// jobDir is derived from the server-supplied job.ID. Guard the directory
+	// scope before os.MkdirAll and the deferred cleanupJobDir RemoveAll: an
+	// empty (or ".") ID collapses jobDir to the temp root itself, and a ".."
+	// component walks outside it. Mirrors the guard in processJob.
+	if job.ID == "" || pathutil.ContainsPathTraversal(job.ID) ||
+		filepath.Clean(jobDir) == filepath.Clean(w.tempDir) {
+		w.reportInfraFailure(job.ID, 1, fmt.Sprintf("invalid job ID %q: refusing to create job directory", job.ID))
+		return
+	}
 	if err := os.MkdirAll(jobDir, 0755); err != nil {
 		w.reportInfraFailure(job.ID, 1, fmt.Sprintf("Failed to create job directory: %v", err))
 		return
