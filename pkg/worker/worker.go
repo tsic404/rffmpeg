@@ -83,10 +83,12 @@ type Worker struct {
 	// SETUP response is inside TLS and the worker cannot observe it.
 	rtspsUDPSupported bool
 
-	// regMu guards id/client.workerID updates and serializes re-registration:
-	// poll failures and heartbeat failures can both trigger reregister()
-	// concurrently; without serialization the ID swap races with readers and
-	// an in-flight job can end up reported under two identities.
+	// regMu guards id/client.workerID/caps updates and serializes
+	// re-registration: poll failures and heartbeat failures can both trigger
+	// reregister() concurrently; without serialization the ID swap races with
+	// readers and an in-flight job can end up reported under two identities.
+	// caps is also read by reregister() to replay the registered capabilities,
+	// so every read and write of it stays under this lock.
 	regMu        sync.Mutex
 	reregisterMu sync.Mutex          // held while a re-registration is in flight (singleflight)
 	inflightReg  *registrationFlight // guarded by reregisterMu
@@ -278,7 +280,13 @@ func (w *Worker) ID() string {
 // Performs initial registration and stores capabilities for later re-registration
 // after server restart.
 func (w *Worker) Register(caps protocol.WorkerCapabilities) error {
-	return w.register(caps, w.totalJobsCompleted == 0 && len(w.activeJobs) == 0)
+	// The counters and activeJobs are owned by mu; read them under it so a
+	// concurrent job completion or poll cannot race with the firstRegistration
+	// decision.
+	w.mu.Lock()
+	firstRegistration := w.totalJobsCompleted == 0 && len(w.activeJobs) == 0
+	w.mu.Unlock()
+	return w.register(caps, firstRegistration)
 }
 
 // register performs the registration. firstRegistration controls whether the
@@ -288,11 +296,13 @@ func (w *Worker) Register(caps protocol.WorkerCapabilities) error {
 // restart must NOT zero them — resetting dropped the worker out of the
 // eviction median sample pool and re-opened the cold-start window.
 func (w *Worker) register(caps protocol.WorkerCapabilities, firstRegistration bool) error {
-	// Store capabilities for re-registration
-	w.caps = caps
-
 	w.regMu.Lock()
 	defer w.regMu.Unlock()
+
+	// Store capabilities for re-registration. RegMu serializes this write with
+	// reregister()'s read; an unlocked write let a concurrent re-registration
+	// read a partially updated capability struct (-race).
+	w.caps = caps
 
 	workerID, err := w.client.Register(w.name, caps)
 	if err != nil {
@@ -369,7 +379,10 @@ func (w *Worker) reregister() bool {
 	}()
 
 	log.Printf("Attempting re-registration with server...")
-	if err := w.register(w.caps, false); err != nil {
+	w.regMu.Lock()
+	caps := w.caps
+	w.regMu.Unlock()
+	if err := w.register(caps, false); err != nil {
 		log.Printf("Re-registration failed: %v", err)
 		return false
 	}
@@ -438,14 +451,16 @@ func (w *Worker) Start(ctx context.Context) {
 // Stop stops the worker: it breaks the Start loop, cancels all in-flight jobs,
 // and waits for them to finish their upload/cleanup before returning.
 func (w *Worker) Stop() {
+	w.mu.Lock()
+	// Closing stopCh under mu is what makes Wait() below safe: pollAndProcess
+	// checks the same channel under mu before adding to jobsWG, so once Stop
+	// owns mu here no further Add can start while Wait runs.
 	select {
 	case <-w.stopCh:
 		// Already stopped
 	default:
 		close(w.stopCh)
 	}
-
-	w.mu.Lock()
 	for jobID, cancel := range w.activeJobs {
 		log.Printf("Cancelling job %s", jobID)
 		cancel()
@@ -498,31 +513,44 @@ func (w *Worker) pollAndProcess(ctx context.Context) {
 	w.pullConflictCount = 0
 
 	for _, job := range jobs {
-		// Do not start new work once Stop was requested.
-		select {
-		case <-w.stopCh:
-			return
-		default:
-		}
-
 		// Start processing in a goroutine with atomic check-and-add to prevent race condition
 		jobCtx, cancel := context.WithCancel(ctx)
 
 		w.mu.Lock()
+		// Do not start new work once Stop was requested. The check, the
+		// activeJobs insert and jobsWG.Add share one critical section with
+		// Stop's close(stopCh) + Wait, so a Wait can never begin with a
+		// matching Add still to come (sync.WaitGroup reuse misuse).
+		select {
+		case <-w.stopCh:
+			w.mu.Unlock()
+			cancel()
+			return
+		default:
+		}
 		if _, exists := w.activeJobs[job.ID]; exists {
 			w.mu.Unlock()
 			cancel() // Clean up the unused context
 			continue // Already processing this job
 		}
 		w.activeJobs[job.ID] = cancel
+		w.jobsWG.Add(1)
 		w.mu.Unlock()
 
-		w.jobsWG.Add(1)
+		if pollJobAdmittedHook != nil {
+			pollJobAdmittedHook()
+		}
+
 		go func(job protocol.JobInfo, jobCtx context.Context, cancel context.CancelFunc) {
 			w.processJob(jobCtx, job, cancel, true)
 		}(job, jobCtx, cancel)
 	}
 }
+
+// pollJobAdmittedHook, when non-nil, runs after pollAndProcess admits a job
+// and releases w.mu, before the job goroutine starts. Nil in production;
+// tests use it to pin the interleaving between job admission and Stop.
+var pollJobAdmittedHook func()
 
 // Pull-conflict backoff schedule: the poll loop backs off on pull conflicts
 // that must not re-register immediately — evicted slow nodes, or offline
