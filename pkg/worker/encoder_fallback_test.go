@@ -247,6 +247,52 @@ func TestEncoderFallback_buildFallbackArgs_OutputPathPreservation(t *testing.T) 
 	}
 }
 
+func TestEncoderFallback_buildFallbackArgs_AppendsMissingEncoderBeforeOutput(t *testing.T) {
+	tests := []struct {
+		name       string
+		args       []string
+		outputPath string
+	}{
+		{
+			name:       "output already in args",
+			args:       []string{"-i", "input.mp4", "output.mp4"},
+			outputPath: "output.mp4",
+		},
+		{
+			name:       "output options precede output token",
+			args:       []string{"-i", "input.mp4", "-vf", "scale=1280:720", "output.mp4"},
+			outputPath: "output.mp4",
+		},
+		{
+			name:       "output missing from args",
+			args:       []string{"-i", "input.mp4"},
+			outputPath: "output.mp4",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fallback := NewEncoderFallback()
+			got := fallback.buildFallbackArgs(tt.args, "libx264", tt.outputPath)
+
+			encoderIdx := indexOfArg(got, "-c:v")
+			if encoderIdx < 0 {
+				t.Fatalf("missing -c:v in args: %v", got)
+			}
+			if got[encoderIdx+1] != "libx264" {
+				t.Errorf("-c:v value = %q, want libx264", got[encoderIdx+1])
+			}
+			outputIdx := indexOfArg(got, tt.outputPath)
+			if outputIdx < 0 {
+				t.Fatalf("output path %q not found in args: %v", tt.outputPath, got)
+			}
+			if encoderIdx > outputIdx {
+				t.Errorf("encoder flag at %d comes after output %q at %d; args: %v", encoderIdx, tt.outputPath, outputIdx, got)
+			}
+		})
+	}
+}
+
 func TestEncoderFallback_SoftwareFallbackChain_MultiStep(t *testing.T) {
 	fallback := NewEncoderFallback()
 

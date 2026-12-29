@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -425,5 +426,119 @@ func TestLoadConfigMissingFile__ReturnsLoadError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "failed to load config file") {
 		t.Fatalf("error = %q, want it to name the config-file load failure", err)
+	}
+}
+
+func TestLoadConfig__UnknownTLSMinVersionReturnsError(t *testing.T) {
+	clearServerEnv(t)
+	content := `{"port":"7000","data_dir":"/data","tls":{"enabled":false,"min_version":772}}`
+	path := writeServerConfig(t, content)
+	tests := []struct {
+		name       string
+		input      string
+		tlsEnabled bool
+	}{
+		{name: "TLS enabled", input: "TLS1.4", tlsEnabled: true},
+		{name: "TLS disabled", input: "TLS1.4", tlsEnabled: false},
+		{name: "padded spelling", input: " TLS1.3 ", tlsEnabled: true},
+		{name: "pure whitespace", input: "   ", tlsEnabled: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := loadConfig(&config.Flags{
+				Config:        path,
+				TLSEnabled:    tt.tlsEnabled,
+				TLSMinVersion: tt.input,
+			})
+			if err == nil {
+				t.Fatal("loadConfig() error = nil, want unknown TLS version error")
+			}
+			if cfg != nil {
+				t.Fatalf("loadConfig() config = %+v, want nil", cfg)
+			}
+			for _, want := range []string{
+				"--tls-min-version",
+				strconv.Quote(tt.input),
+				"TLS1.0",
+				"TLS1.1",
+				"TLS1.2",
+				"TLS1.3",
+			} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("loadConfig() error = %q, want it to contain %q", err, want)
+				}
+			}
+			after, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatalf("read config after failed load: %v", readErr)
+			}
+			if string(after) != content {
+				t.Errorf("config file changed after failed load: got %q, want %q", after, content)
+			}
+		})
+	}
+}
+
+func TestLoadConfig__TLSMinVersionOverridesAndDuplicates(t *testing.T) {
+	clearServerEnv(t)
+	noTLS := writeServerConfig(t, `{"port":"7000","data_dir":"/data"}`)
+	disabled := writeServerConfig(t, `{"port":"7000","data_dir":"/data","tls":{"enabled":false,"min_version":772}}`)
+	enabled := writeServerConfig(t, `{"port":"7000","data_dir":"/data","tls":{"enabled":true,"min_version":772}}`)
+
+	tests := []struct {
+		name        string
+		configPath  string
+		args        []string
+		wantMin     uint16
+		wantEnabled bool
+		wantErr     bool
+	}{
+		{name: "no lower layer defaults to TLS 1.2", configPath: noTLS, wantMin: 0x0303},
+		{name: "empty flag keeps no-lower default", configPath: noTLS, args: []string{"--tls-min-version="}, wantMin: 0x0303},
+		{name: "unset keeps lower TLS 1.3", configPath: disabled, wantMin: 0x0304},
+		{name: "empty flag keeps lower TLS 1.3", configPath: disabled, args: []string{"--tls-min-version="}, wantMin: 0x0304},
+		{name: "valid flag overrides lower TLS 1.3", configPath: disabled, args: []string{"--tls-min-version=TLS1.2"}, wantMin: 0x0303},
+		{name: "case-insensitive flag overrides lower", configPath: disabled, args: []string{"--tls-min-version=tls13"}, wantMin: 0x0304},
+		{name: "numeric spelling overrides lower", configPath: disabled, args: []string{"--tls-min-version=1.2"}, wantMin: 0x0303},
+		{name: "valid flag keeps TLS enabled", configPath: enabled, args: []string{"--tls-min-version=TLS1.2"}, wantMin: 0x0303, wantEnabled: true},
+		{name: "last valid wins over earlier unknown", configPath: disabled, args: []string{"--tls-min-version=TLS1.4", "--tls-min-version=TLS1.2"}, wantMin: 0x0303},
+		{name: "last empty wins over earlier valid", configPath: disabled, args: []string{"--tls-min-version=TLS1.2", "--tls-min-version="}, wantMin: 0x0304},
+		{name: "last unknown wins over earlier valid", configPath: disabled, args: []string{"--tls-min-version=TLS1.3", "--tls-min-version=TLS1.4"}, wantErr: true},
+		{name: "last whitespace wins over earlier valid", configPath: disabled, args: []string{"--tls-min-version=TLS1.3", "--tls-min-version= TLS1.3 "}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := append([]string{"--config=" + tt.configPath}, tt.args...)
+			flags := parseServerFlags(t, args...)
+			cfg, err := loadConfig(flags)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("loadConfig() error = nil, want unknown TLS version error")
+				}
+				if cfg != nil {
+					t.Fatalf("loadConfig() config = %+v, want nil", cfg)
+				}
+				for _, want := range []string{"--tls-min-version", "TLS1.0", "TLS1.1", "TLS1.2", "TLS1.3"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("loadConfig() error = %q, want it to contain %q", err, want)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("loadConfig() error = %v", err)
+			}
+			if cfg.TLS == nil {
+				t.Fatal("loadConfig() TLS = nil, want config")
+			}
+			if cfg.TLS.MinVersion != tt.wantMin {
+				t.Errorf("TLS.MinVersion = %x, want %x", cfg.TLS.MinVersion, tt.wantMin)
+			}
+			if cfg.TLS.Enabled != tt.wantEnabled {
+				t.Errorf("TLS.Enabled = %v, want %v", cfg.TLS.Enabled, tt.wantEnabled)
+			}
+		})
 	}
 }

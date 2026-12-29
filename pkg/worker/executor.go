@@ -485,17 +485,18 @@ func findSeparatorIndex(args []string) int {
 	return -1
 }
 
-// hasOutputArg checks if the args already contain an output file argument.
+// outputArgIndex returns the index of the first output file argument, or -1
+// when none is present.
 // ffmpeg grammar: inputs are introduced by -i/--input, outputs are bare
 // positional tokens (or "-"). A bare token is only a clear output after at
 // least one "-i <input>" pair; before that it is an input whose "-i" was
 // omitted, and treating it as an output would suppress the server-appended
 // output path and leave ffmpeg with no input. Does NOT handle the "--"
 // separator — use BuildArgs for that.
-func hasOutputArg(args []string) bool {
+func outputArgIndex(args []string) int {
 	expectingValue := false
 	seenInput := false
-	for _, arg := range args {
+	for i, arg := range args {
 		if expectingValue {
 			// This arg is a value for the previous flag, not an output file.
 			expectingValue = false
@@ -528,11 +529,16 @@ func hasOutputArg(args []string) bool {
 			continue
 		}
 		if arg == "-" || !strings.HasPrefix(arg, "-") {
-			return true
+			return i
 		}
 		expectingValue = isFlagWithValue(arg)
 	}
-	return false
+	return -1
+}
+
+// hasOutputArg checks if the args already contain an output file argument.
+func hasOutputArg(args []string) bool {
+	return outputArgIndex(args) >= 0
 }
 
 // splitProgressLines is a bufio.SplitFunc that normalizes ffmpeg's

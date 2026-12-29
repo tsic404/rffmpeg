@@ -622,7 +622,9 @@ func loadConfig(flags *config.Flags) (*config.ServerConfig, error) {
 	}
 
 	// Merge command-line flags (highest priority)
-	cfg.Merge(flags)
+	if err := cfg.Merge(flags); err != nil {
+		return nil, fmt.Errorf("failed to apply flags: %w", err)
+	}
 
 	// Apply defaults for empty values
 	if cfg.Port == "" {

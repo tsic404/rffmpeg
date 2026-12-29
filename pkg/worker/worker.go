@@ -235,7 +235,7 @@ func New(cfg Config) (*Worker, error) {
 		hwCodecChecker:              hwCodecChecker,
 		auditRecorder:               auditRecorder,
 		auditNotifier:               auditNotifier,
-		gpuDetector:                 gpu.NewDetector(),
+		gpuDetector:                 gpu.NewDetectorWithFFmpegPath(cfg.FFmpegPath),
 		stopCh:                      make(chan struct{}),
 	}, nil
 }

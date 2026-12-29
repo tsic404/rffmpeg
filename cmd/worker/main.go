@@ -93,7 +93,7 @@ func main() {
 
 	// Detect capabilities
 	ctx := context.Background()
-	caps, err := detectCapabilities(ctx, cfg, gpu.NewDetector())
+	caps, err := detectCapabilities(ctx, cfg, gpu.NewDetectorWithFFmpegPath(cfg.FFmpegPath))
 	if err != nil {
 		log.Printf("Warning: Capability detection failed: %v", err)
 		// Continue with empty capabilities
