@@ -186,3 +186,46 @@ func TestEncodingRetry_KeepsHardwareTargetDevice(t *testing.T) {
 		t.Errorf("retry -vf = %q, want nv12 upload", argValue(args, "-vf"))
 	}
 }
+
+// TestEncodingRetry_QSVWithoutProvenDeviceSkipsDeviceParams covers a QSV retry
+// whose proven path is empty: retryDeviceParams returns nil, so the retry must
+// run without device parameters instead of panicking on a short slice and
+// having the failure misclassified as WORKER_CRASH.
+func TestEncodingRetry_QSVWithoutProvenDeviceSkipsDeviceParams(t *testing.T) {
+	exec := &scriptedExecutor{results: []ExecResult{{ExitCode: 0}}}
+	re := &RetryExecutor{
+		executor:    exec,
+		interceptor: NewErrorInterceptor(),
+		pruner:      NewParamPruner(),
+		config:      DefaultRetryConfig(),
+		fallback:    NewEncoderFallback(),
+	}
+	re.SetHardwareCapabilities(testHardwareCapabilities(
+		[]encoder.EncoderFamily{encoder.EncoderH264VAAPI, encoder.EncoderH264QSV},
+		map[encoder.EncoderFamily][]string{
+			encoder.EncoderH264VAAPI: {"/dev/dri/renderD128"},
+			encoder.EncoderH264QSV:   {""},
+		}))
+
+	result := re.executeWithRetryHooks(context.Background(),
+		[]string{"-i", "in.mp4", "-c:v", "h264_vaapi", "-vaapi_device", "/dev/dri/renderD128", "-f", "null", "-"},
+		"-", true, nil, nil, nil, nil, true, nil, false, failedPrior(ErrorTypeEncoderNotFound))
+
+	if exec.calls != 1 || !result.Success {
+		t.Fatalf("retry calls/success = %d/%v, want one successful retry", exec.calls, result.Success)
+	}
+	if result.FinalStage != RetryStageEncodingRetry {
+		t.Errorf("FinalStage = %s, want %s", result.FinalStage, RetryStageEncodingRetry)
+	}
+	args := exec.argLists[0]
+	if got := extractEncoderFromArgs(args); got != "h264_qsv" {
+		t.Errorf("retry encoder = %q, want h264_qsv", got)
+	}
+	if argValue(args, "-qsv_device") != "" || argValue(args, "-init_hw_device") != "" {
+		t.Errorf("retry carried QSV device params without a proven path: %v", args)
+	}
+	last := result.AuditTrail[len(result.AuditTrail)-1]
+	if !last.Success || last.ErrorType != "" {
+		t.Errorf("retry attempt = %+v, want a successful attempt with no error classification", last)
+	}
+}
