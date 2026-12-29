@@ -360,6 +360,15 @@ func (h *ChunkUploadHandler) UploadChunk(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Serialize with completion of the same session. Completion holds this
+	// lock from claim through finalize, so a chunk cannot be written after the
+	// session committed (and its chunk directory was removed), and completion
+	// always observes chunks that were already in flight. The session state is
+	// read below, under the lock, so a chunk arriving after completion sees
+	// the completed status and is refused instead of leaving an orphan.
+	release := h.sessionLocks.Lock(uploadID)
+	defer release()
+
 	// Get upload session
 	session, err := h.db.GetUploadSession(uploadID)
 	if err != nil {
