@@ -147,7 +147,7 @@ func (h *Handler) WorkerHeartbeat(w http.ResponseWriter, r *http.Request) {
 
 // PullWorkerJobs handles worker pulling jobs
 func (h *Handler) PullWorkerJobs(w http.ResponseWriter, r *http.Request) {
-	workerID := chi.URLParam(r, "workerId")
+	workerID := pathParam(r, "workerId")
 
 	worker, err := h.db.GetWorker(workerID)
 	if err != nil {
@@ -248,7 +248,7 @@ func (h *Handler) ListWorkers(w http.ResponseWriter, r *http.Request) {
 
 // GetWorker retrieves a single worker by ID
 func (h *Handler) GetWorker(w http.ResponseWriter, r *http.Request) {
-	workerID := chi.URLParam(r, "workerId")
+	workerID := pathParam(r, "workerId")
 
 	worker, err := h.db.GetWorker(workerID)
 	if err != nil {

@@ -11,6 +11,7 @@ package handlers_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
@@ -138,7 +139,7 @@ func TestClientSendsWorkerIDOnTerminalUpdates(t *testing.T) {
 		t.Fatalf("UpdateJobWithFailure sent worker_id=%q, want %q", captured.WorkerID, "my-worker-id")
 	}
 
-	if err := client.SendProgress("job-1", 50, 10, 1, 2, 1.5); err != nil {
+	if err := client.SendProgress(context.Background(), "job-1", 50, 10, 1, 2, 1.5); err != nil {
 		t.Fatal(err)
 	}
 	if captured.WorkerID != "my-worker-id" {

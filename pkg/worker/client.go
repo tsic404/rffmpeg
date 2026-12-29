@@ -223,7 +223,7 @@ func (c *Client) Heartbeat(status protocol.WorkerStatus, activeJobs []string, jo
 // caller's context bounds the request, so a stop or a slow status endpoint
 // never leaves the poll goroutine holding an in-flight request.
 func (c *Client) GetJob(ctx context.Context, jobID string) (*protocol.JobInfo, error) {
-	resp, err := c.doRequestContext(ctx, "GET", "/jobs/"+jobID, nil)
+	resp, err := c.doRequestContext(ctx, "GET", "/jobs/"+url.PathEscape(jobID), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +238,7 @@ func (c *Client) GetJob(ctx context.Context, jobID string) (*protocol.JobInfo, e
 
 // PullJobs pulls pending jobs assigned to this worker
 func (c *Client) PullJobs() ([]protocol.JobInfo, error) {
-	url := fmt.Sprintf("%s%s/workers/%s/jobs", c.baseURL, apiSuffix, c.getWorkerID())
+	url := fmt.Sprintf("%s%s/workers/%s/jobs", c.baseURL, apiSuffix, url.PathEscape(c.getWorkerID()))
 
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
@@ -312,7 +312,7 @@ func (c *Client) DownloadInput(ctx context.Context, fileID, destPath string) err
 		}
 	} else {
 		// Server file ID — fetch from server
-		downloadURL = fmt.Sprintf("%s%s/files/%s", c.baseURL, apiSuffix, fileID)
+		downloadURL = fmt.Sprintf("%s%s/files/%s", c.baseURL, apiSuffix, url.PathEscape(fileID))
 		req, err = http.NewRequestWithContext(ctx, "GET", downloadURL, nil)
 		if err != nil {
 			return fmt.Errorf("failed to create request: %w", err)
@@ -381,7 +381,7 @@ func (c *Client) UpdateJobWithFailure(jobID string, status protocol.JobStatus, e
 		PushConnections: pushConnections,
 	}
 
-	url := fmt.Sprintf("%s%s/jobs/%s", c.baseURL, apiSuffix, jobID)
+	url := fmt.Sprintf("%s%s/jobs/%s", c.baseURL, apiSuffix, url.PathEscape(jobID))
 	jsonBody, err := json.Marshal(req)
 	if err != nil {
 		return fmt.Errorf("failed to marshal request: %w", err)
@@ -424,7 +424,7 @@ func (c *Client) SendStderrChunk(jobID string, chunk string) error {
 		WorkerID:    c.getWorkerID(),
 	}
 
-	url := fmt.Sprintf("%s%s/jobs/%s", c.baseURL, apiSuffix, jobID)
+	url := fmt.Sprintf("%s%s/jobs/%s", c.baseURL, apiSuffix, url.PathEscape(jobID))
 	jsonBody, err := json.Marshal(req)
 	if err != nil {
 		return fmt.Errorf("failed to marshal request: %w", err)
@@ -460,7 +460,7 @@ func (c *Client) SendStdoutChunk(jobID string, chunk []byte) error {
 		WorkerID:    c.getWorkerID(),
 	}
 
-	url := fmt.Sprintf("%s%s/jobs/%s", c.baseURL, apiSuffix, jobID)
+	url := fmt.Sprintf("%s%s/jobs/%s", c.baseURL, apiSuffix, url.PathEscape(jobID))
 	jsonBody, err := json.Marshal(req)
 	if err != nil {
 		return fmt.Errorf("failed to marshal request: %w", err)
@@ -527,7 +527,7 @@ func (c *Client) UploadOutput(jobID, filePath string) error {
 
 	// worker_id identifies the uploader: the server refuses an upload from a
 	// worker that no longer owns the job (migrated after a heartbeat timeout).
-	url := fmt.Sprintf("%s%s/jobs/%s/output?worker_id=%s", c.baseURL, apiSuffix, jobID,
+	url := fmt.Sprintf("%s%s/jobs/%s/output?worker_id=%s", c.baseURL, apiSuffix, url.PathEscape(jobID),
 		url.QueryEscape(c.getWorkerID()))
 	httpReq, err := http.NewRequest("POST", url, pr)
 	if err != nil {

@@ -1,7 +1,10 @@
 package worker
 
 import (
+	"context"
 	"log"
+	"net/url"
+	"sync"
 	"time"
 
 	"github.com/tsic404/rffmpeg/pkg/protocol"
@@ -14,10 +17,14 @@ import (
 // frame/size updates and the terminal summary), which the CLI already
 // receives as structured progress pushes.
 type ProgressRouter struct {
+	// ctx is the job's context: progress pushes bound their request to it so a
+	// cancelled job stops waiting on a slow server immediately.
+	ctx        context.Context
 	parser     *ProgressParser
 	client     *Client
 	jobID      string
 	underlying StderrHandler
+	lastSendMu sync.Mutex
 	lastSend   time.Time
 	sendDelay  time.Duration
 }
@@ -25,8 +32,12 @@ type ProgressRouter struct {
 // NewProgressRouter creates a new ProgressRouter.
 // underlying is the handler that receives forwarded stderr lines — ffmpeg's
 // raw -stats output is filtered out before reaching it (typically a StderrBatcher).
-func NewProgressRouter(client *Client, jobID string, underlying StderrHandler) *ProgressRouter {
+func NewProgressRouter(ctx context.Context, client *Client, jobID string, underlying StderrHandler) *ProgressRouter {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return &ProgressRouter{
+		ctx:        ctx,
 		parser:     NewProgressParser(),
 		client:     client,
 		jobID:      jobID,
@@ -60,7 +71,7 @@ func (r *ProgressRouter) StartAttempt() {
 // -stats frame landed at ~95%. Bypasses the throttle: the job is done.
 func (r *ProgressRouter) SendFinal() {
 	dur := r.parser.DurationUs()
-	if err := r.client.SendProgress(r.jobID, 100.0, 0, dur, dur, 0); err != nil {
+	if err := r.client.SendProgress(r.ctx, r.jobID, 100.0, 0, dur, dur, 0); err != nil {
 		log.Printf("Job %s: failed to send final progress update: %v", r.jobID, err)
 	}
 }
@@ -99,10 +110,13 @@ func (r *ProgressRouter) Handler() StderrHandler {
 		// the reader sees, and a step visible between rendered rows would be
 		// averaged away before it could render n/a.
 		now := time.Now()
+		r.lastSendMu.Lock()
 		if now.Sub(r.lastSend) < r.sendDelay {
+			r.lastSendMu.Unlock()
 			return
 		}
 		r.lastSend = now
+		r.lastSendMu.Unlock()
 
 		// Parse the progress line. A frame below the job's monotonic floor (a
 		// retry climbing back to the displayed mark) is dropped and costs this
@@ -120,7 +134,7 @@ func (r *ProgressRouter) Handler() StderrHandler {
 		}
 
 		// Send progress update to server
-		if err := r.client.SendProgress(r.jobID, frame.Percent, frame.EtaSeconds, frame.TimeUs, frame.DurationUs, frame.Speed); err != nil {
+		if err := r.client.SendProgress(r.ctx, r.jobID, frame.Percent, frame.EtaSeconds, frame.TimeUs, frame.DurationUs, frame.Speed); err != nil {
 			log.Printf("Job %s: failed to send progress update: %v", r.jobID, err)
 		}
 	}
@@ -129,11 +143,15 @@ func (r *ProgressRouter) Handler() StderrHandler {
 // Reset resets the parser state for a new job.
 func (r *ProgressRouter) Reset() {
 	r.parser.Reset()
+	r.lastSendMu.Lock()
 	r.lastSend = time.Time{}
+	r.lastSendMu.Unlock()
 }
 
 // SendProgress sends a progress update to the server without changing job status.
-func (c *Client) SendProgress(jobID string, progressPercent float64, etaSeconds int, timeUs, durationUs int64, speed float64) error {
+// The caller's context bounds the PATCH so cancelling the job aborts a stalled
+// progress push instead of waiting out the client timeout.
+func (c *Client) SendProgress(ctx context.Context, jobID string, progressPercent float64, etaSeconds int, timeUs, durationUs int64, speed float64) error {
 	req := protocol.JobUpdateRequest{
 		Progress:   progressPercent,
 		EtaSeconds: etaSeconds,
@@ -143,7 +161,7 @@ func (c *Client) SendProgress(jobID string, progressPercent float64, etaSeconds 
 		WorkerID:   c.getWorkerID(),
 	}
 
-	resp, err := c.doRequest("PATCH", "/jobs/"+jobID, req)
+	resp, err := c.doRequestContext(ctx, "PATCH", "/jobs/"+url.PathEscape(jobID), req)
 	if err != nil {
 		return err
 	}
