@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -28,7 +29,7 @@ func TestClientWorkerIDReadsAreSynchronized(t *testing.T) {
 		"UpdateJob":       func() error { return client.UpdateJob("job-1", protocol.JobStatusCompleted, 0, "", false) },
 		"SendStderrChunk": func() error { return client.SendStderrChunk("job-1", "chunk") },
 		"SendStdoutChunk": func() error { return client.SendStdoutChunk("job-1", []byte("chunk")) },
-		"SendProgress":    func() error { return client.SendProgress("job-1", 1, 1, 1, 1, 1) },
+		"SendProgress":    func() error { return client.SendProgress(context.Background(), "job-1", 1, 1, 1, 1, 1) },
 	}
 
 	var wg sync.WaitGroup

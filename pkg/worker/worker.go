@@ -1047,7 +1047,7 @@ func (w *Worker) processJob(ctx context.Context, job protocol.JobInfo, cancel co
 	flushStderr = batcher.FlushAndWait
 
 	// Create progress router to parse stderr for progress/ETA and send periodic updates
-	progressRouter := NewProgressRouter(w.client, job.ID, batcher.StderrHandler())
+	progressRouter := NewProgressRouter(jobCtx, w.client, job.ID, batcher.StderrHandler())
 	defer progressRouter.Reset()
 
 	// C-145: one record per launched ffmpeg process, numbered across the whole

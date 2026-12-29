@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1959,7 +1960,7 @@ func TestProgressRouter_SendFinal(t *testing.T) {
 	defer srv.Close()
 
 	client := NewClient(srv.URL, "worker-1", "")
-	router := NewProgressRouter(client, "job-1", func(line string) {})
+	router := NewProgressRouter(context.Background(), client, "job-1", func(line string) {})
 	router.SetDuration(60_000_000)
 
 	router.SendFinal()
@@ -1987,7 +1988,7 @@ func TestProgressRouterHandlerFiltersStatsLines(t *testing.T) {
 	var mu sync.Mutex
 	var forwarded []string
 	client := NewClient(srv.URL, "worker-1", "")
-	router := NewProgressRouter(client, "job-1", func(line string) {
+	router := NewProgressRouter(context.Background(), client, "job-1", func(line string) {
 		mu.Lock()
 		forwarded = append(forwarded, line)
 		mu.Unlock()
@@ -2033,7 +2034,7 @@ func TestProgressRouter_RateWindowUsesRenderedRows(t *testing.T) {
 	defer srv.Close()
 
 	client := NewClient(srv.URL, "worker-1", "")
-	router := NewProgressRouter(client, "job-1", func(string) {})
+	router := NewProgressRouter(context.Background(), client, "job-1", func(string) {})
 	router.SetDuration(60_000_000)
 	router.sendDelay = time.Hour // keep the second line throttled regardless of test speed
 
@@ -2066,7 +2067,7 @@ func TestProgressRouter_UnparseableTimeDoesNotConsumePushSlot(t *testing.T) {
 	defer srv.Close()
 
 	client := NewClient(srv.URL, "worker-1", "")
-	router := NewProgressRouter(client, "job-1", func(string) {})
+	router := NewProgressRouter(context.Background(), client, "job-1", func(string) {})
 	router.SetDuration(60_000_000)
 	router.sendDelay = time.Hour // a second push would be throttled away
 
@@ -2130,7 +2131,7 @@ func TestProgressRouter_ProgressNeverRegresses(t *testing.T) {
 	defer srv.Close()
 
 	client := NewClient(srv.URL, "worker-1", "")
-	router := NewProgressRouter(client, "job-1", func(string) {})
+	router := NewProgressRouter(context.Background(), client, "job-1", func(string) {})
 	router.SetDuration(60_000_000) // 60s input, what probeInputDurationUs seeds
 	router.sendDelay = 0           // the 1s throttle is not what this test pins
 
@@ -2323,7 +2324,7 @@ func TestProgressRouter_HeaderDurationDoesNotWidenSeekWindow(t *testing.T) {
 	defer srv.Close()
 
 	client := NewClient(srv.URL, "worker-1", "")
-	router := NewProgressRouter(client, "job-1", func(string) {})
+	router := NewProgressRouter(context.Background(), client, "job-1", func(string) {})
 	router.sendDelay = 0 // the throttle is not what this test pins
 
 	// -ss 240 -t 60 over a 5-minute input: a 60s output window.
