@@ -493,7 +493,7 @@ func (h *Handler) UpdateJob(w http.ResponseWriter, r *http.Request) {
 			log.Printf("Failed to update job progress for job %s: %v", jobID, err)
 		}
 
-		if accepted || err != nil {
+		if accepted {
 			if err := h.wsHub.BroadcastProgress(jobID, req.Progress, req.TimeUs, req.DurationUs, req.Speed, req.EtaSeconds); err != nil {
 				log.Printf("Failed to broadcast progress for job %s: %v", jobID, err)
 			}
