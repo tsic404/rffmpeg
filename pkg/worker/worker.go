@@ -1792,8 +1792,9 @@ uploadOutput:
 		log.Printf("Job %s: direct mode — output written to local path, upload skipped", job.ID)
 	}
 
-	// Cache the output for future requests (skip for direct mode and network URL outputs)
-	if !cached && !directMode && !isNetOutput {
+	// Cache the output for future requests (skip for direct mode, network
+	// outputs, and streaming outputs — stdout has no local file to cache)
+	if !cached && !directMode && !isNetOutput && !job.StreamingOutput {
 		// Use shorter TTL for URL-based inputs (content may change without URL changing)
 		cacheTTL := time.Duration(0)
 		for _, input := range job.InputFiles {
