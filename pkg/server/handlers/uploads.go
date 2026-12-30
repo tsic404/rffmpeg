@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -128,13 +129,16 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 	}
 	fileID := actualChecksum
 
-	// Handle optional checksum
-	var checksum *string
-	if cs := r.FormValue("checksum"); cs != "" {
-		checksum = &cs
-	} else {
-		checksum = &actualChecksum
+	// A supplied whole-file checksum is a claim about the bytes the caller
+	// meant to send; accepting a mismatch would hand back an id (the content
+	// hash) for a different file than the caller verified (C-36, C-40).
+	if cs := r.FormValue("checksum"); cs != "" && !strings.EqualFold(cs, actualChecksum) {
+		writeError(w, http.StatusBadRequest, protocol.NewProtocolError(
+			protocol.ErrCodeInvalidRequest, "Checksum mismatch", nil,
+		))
+		return
 	}
+	checksum := &actualChecksum
 
 	_, err = h.db.CreateFile(header.Filename, path, size, checksum)
 	if err != nil {

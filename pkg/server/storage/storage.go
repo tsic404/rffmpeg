@@ -205,6 +205,11 @@ func (s *Storage) FileExists(fileID string) bool {
 
 // OpenFile opens a file for reading
 func (s *Storage) OpenFile(fileID string) (*os.File, error) {
+	// fileID reaches the filesystem path join below; reject traversal or any
+	// non-hash id before it can open something outside files/.
+	if !ValidateFileID(fileID) {
+		return nil, fmt.Errorf("invalid file ID: %s", fileID)
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	path := s.GetFilePath(fileID)
@@ -296,6 +301,11 @@ func (s *Storage) GetOutputPath(jobID, fileID string) string {
 
 // OpenOutput opens an output file for reading
 func (s *Storage) OpenOutput(fileID string) (*os.File, error) {
+	// Walk matches on filepath.Base, so an arbitrary name would open any file
+	// under output/; accept only the UUID form the uploader assigns.
+	if !ValidateOutputFileID(fileID) {
+		return nil, fmt.Errorf("invalid output file ID: %s", fileID)
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	// Search in all output directories

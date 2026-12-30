@@ -289,8 +289,9 @@ func buildWorkerSummariesAndOverrides(allWorkers []*db.Worker, sharedEncoders []
 // waitForProbeTerminal blocks until the probe job reaches a terminal state,
 // the request context is cancelled, or the overall budget elapses. It returns
 // (nil, nil) on budget exhaustion — the caller maps that to a 504 — and a
-// non-nil error only on a database failure or a cancelled request (whose job
-// is cancelled in flight, mirroring the old poll loop's client-gone path).
+// non-nil error only on a database failure or a cancelled request. In both
+// the client-gone and the budget-expired case the still-live job is cancelled
+// so it cannot keep running after the caller was told the probe is over.
 func (h *Handler) waitForProbeTerminal(ctx context.Context, jobID string, waitTimeout time.Duration) (*db.Job, error) {
 	var notifyCh <-chan struct{}
 	var unsubscribe func()
@@ -320,6 +321,9 @@ func (h *Handler) waitForProbeTerminal(ctx context.Context, jobID string, waitTi
 			}
 			return nil, ctx.Err()
 		case <-timer.C:
+			if err := h.db.CancelJob(jobID); err == nil {
+				h.wsHub.ReleaseJobStream(jobID)
+			}
 			return nil, nil
 		case <-notifyCh:
 
