@@ -203,6 +203,8 @@ func TestClassifyFailureOOMKill(t *testing.T) {
 	}{
 		{"exit code 137", 137, ""},
 		{"oom stderr", 1, "ffmpeg: Cannot allocate memory"},
+		{"standalone oom token", 1, "ffmpeg: OOM while decoding"},
+		{"sentence-case out of memory", 1, "ffmpeg: Out of memory"},
 		{"killed signal", -1, "Killed signal 9 (SIGKILL) on job"},
 	}
 	for _, tc := range cases {
@@ -214,6 +216,31 @@ func TestClassifyFailureOOMKill(t *testing.T) {
 			}
 			if details == "" {
 				t.Error("details should explain the OOM kill")
+			}
+		})
+	}
+}
+
+// TestClassifyFailureOOMKillWordBoundary locks the fix: text that merely
+// contains "oom" (Zoom, Room) or names a signal other than SIGKILL must not
+// be treated as an OOM kill / WORKER_CRASH.
+func TestClassifyFailureOOMKillWordBoundary(t *testing.T) {
+	cases := []struct {
+		name   string
+		stderr string
+	}{
+		{"zoom in log line", "encoder zoom filter: invalid argument"},
+		{"room in log line", "Room layout not supported"},
+		{"killed signal 11", "Killed signal 11 (SIGSEGV) on job"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if isOOMKill(tc.stderr) {
+				t.Errorf("isOOMKill(%q) = true, want false", tc.stderr)
+			}
+			got, _ := ClassifyFailure(1, tc.stderr, "", false, false)
+			if got != protocol.FailureFFmpegError {
+				t.Errorf("stderr=%q classified as %q, want FFMPEG_ERROR", tc.stderr, got)
 			}
 		})
 	}

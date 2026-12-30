@@ -713,7 +713,5 @@ func resolvePath(path, baseDir string) (string, error) {
 
 // parseInt is a helper to parse integers from strings.
 func parseInt(s string) (int, error) {
-	var n int
-	_, err := fmt.Sscanf(s, "%d", &n)
-	return n, err
+	return strconv.Atoi(s)
 }
