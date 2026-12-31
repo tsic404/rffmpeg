@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"strings"
@@ -235,17 +236,29 @@ func (p *judgedHTTPProxy) handle(w http.ResponseWriter, r *http.Request) {
 			reader = io.MultiReader(bytes.NewReader(head), r.Body)
 		}
 		rr := &replayBody{rest: reader}
-		response, err = p.doRequest(ctx, r, &requestURL, target, rr, r.ContentLength)
+		// A plaintext HTTP session has no tunnel or handshake stage: the
+		// transport connection to the judged address is the whole evidence
+		// (C-142). Counting it when the request gets its connection keeps a
+		// session that was established before the budget ended from being
+		// reported unreachable when the response never arrives (AC-64).
+		var established atomic.Bool
+		trace := &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) {
+				if established.CompareAndSwap(false, true) {
+					p.attemptEstablished.Add(1)
+				}
+			},
+		}
+		response, err = p.doRequest(httptrace.WithClientTrace(ctx, trace), r, &requestURL, target, rr, r.ContentLength)
 		if err != nil {
 			if guided {
 				p.ledger.recordSessionOrigin(
 					pushConnectionKind{family: redirectFamily(requestURL.Scheme), purpose: "session"},
-					target, true, false, pushOriginServer)
+					target, true, established.Load(), pushOriginServer)
 			}
 			http.Error(w, "target request failed", http.StatusBadGateway)
 			return
 		}
-		p.attemptEstablished.Add(1)
 		if guided {
 			p.ledger.recordSessionOrigin(
 				pushConnectionKind{family: redirectFamily(requestURL.Scheme), purpose: "session"},
