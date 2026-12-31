@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -242,6 +243,96 @@ func TestJudgedHTTPProxyTracksUpstreamDial(t *testing.T) {
 	}
 	if attempted, established := proxy.Observed(); !attempted || !established {
 		t.Error("a successful judged dial must not be reported as no upstream connection")
+	}
+}
+
+// TestJudgedHTTPProxyCountsConnectedWhenBudgetCancelsResponse proves a
+// plaintext HTTP session is connected once the judged connection carried the
+// request, even when the budget ends before any response arrives (C-142,
+// AC-64).
+func TestJudgedHTTPProxyCountsConnectedWhenBudgetCancelsResponse(t *testing.T) {
+	receiver, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.Close()
+
+	requestSeen := make(chan struct{})
+	release := make(chan struct{})
+	go func() {
+		conn, err := receiver.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		request, err := http.ReadRequest(bufio.NewReader(conn))
+		if err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, request.Body)
+		_ = request.Body.Close()
+		close(requestSeen)
+		// The receiver took the request and holds the connection without
+		// answering, so the budget cancels the response wait.
+		<-release
+	}()
+	defer close(release)
+
+	_, port, err := net.SplitHostPort(receiver.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestHost := net.JoinHostPort("stream.example.test", port)
+	proxy, err := startJudgedHTTPProxy(
+		[]netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		requestHost,
+		newPushLedger(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	proxy.BeginAttempt()
+	proxy.SetAttemptTarget(receiver.Addr().String())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-requestSeen
+		cancel()
+	}()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPut,
+		"http://"+requestHost+"/live", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		response *http.Response
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		response, err := newJudgedProxyClient(t, proxy).Do(request)
+		done <- result{response: response, err: err}
+	}()
+	select {
+	case <-requestSeen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the judged receiver got no HTTP request")
+	}
+	cancel()
+	res := <-done
+	if res.err == nil {
+		res.response.Body.Close()
+		if res.response.StatusCode != http.StatusBadGateway {
+			t.Fatalf("proxy response status = %d, want 502 after the receiver stopped answering", res.response.StatusCode)
+		}
+	}
+	attempted, established := proxy.Observed()
+	if !attempted || !established {
+		t.Fatalf("Observed = (%v, %v), want attempted and connected: the judged connection carried the request before the budget ended",
+			attempted, established)
 	}
 }
 
