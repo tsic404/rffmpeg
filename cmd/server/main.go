@@ -626,13 +626,11 @@ func loadConfig(flags *config.Flags) (*config.ServerConfig, error) {
 		return nil, fmt.Errorf("failed to apply flags: %w", err)
 	}
 
-	// Apply defaults for empty values
-	if cfg.Port == "" {
-		cfg.Port = "8080"
-	}
-	if cfg.DataDir == "" {
-		cfg.DataDir = "./data"
-	}
+	// Port and data dir default only while their source is unresolved. By the
+	// time flags are merged, only an explicit JSON "" can leave them empty:
+	// LoadFromEnv skips empty env vars (keeping the default) and a JSON config
+	// does not read PORT/DATA_DIR at all. Validate must reject the empty value
+	// instead of quietly restoring the default.
 	if cfg.Version == "" {
 		cfg.Version = "1.0.0"
 	}

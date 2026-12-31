@@ -563,7 +563,7 @@ func (c *ServerConfig) Validate() error {
 		return fmt.Errorf("port is required")
 	}
 	if c.DataDir == "" {
-		return fmt.Errorf("data directory is required")
+		return fmt.Errorf("data_dir is required")
 	}
 	// 0 is meaningful (disable the SQLite busy wait) but a negative value
 	// cannot be honored; reject it loudly rather than let it fall back to the

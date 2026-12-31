@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -37,6 +38,59 @@ func clearServerEnv(t *testing.T) {
 	for _, key := range []string{"PORT", "DATA_DIR", "VERSION", "RFFMPEG_SERVER_TOKEN"} {
 		t.Setenv(key, "")
 	}
+}
+
+// unsetServerEnv removes keys for the duration of the test; the t.Setenv call
+// keeps the cleanup that restores the outer environment.
+func unsetServerEnv(t *testing.T, keys ...string) {
+	t.Helper()
+	for _, key := range keys {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatalf("unset %s: %v", key, err)
+		}
+	}
+}
+
+type portDataDirField struct {
+	name       string
+	jsonKey    string
+	flagName   string
+	envKey     string
+	defaultVal string
+	otherPairs string
+	value      func(*config.ServerConfig) string
+}
+
+func portDataDirFields() []portDataDirField {
+	return []portDataDirField{
+		{
+			name:       "port",
+			jsonKey:    "port",
+			flagName:   "--port",
+			envKey:     "PORT",
+			defaultVal: "8080",
+			otherPairs: `"data_dir":"/file/data","tls":{"enabled":false,"min_version":772}`,
+			value:      func(cfg *config.ServerConfig) string { return cfg.Port },
+		},
+		{
+			name:       "data_dir",
+			jsonKey:    "data_dir",
+			flagName:   "--data-dir",
+			envKey:     "DATA_DIR",
+			defaultVal: "./data",
+			otherPairs: `"port":"7000","tls":{"enabled":false,"min_version":772}`,
+			value:      func(cfg *config.ServerConfig) string { return cfg.DataDir },
+		},
+	}
+}
+
+func configJSONField(field portDataDirField, include bool, value string) string {
+	parts := []string{field.otherPairs}
+	if include {
+		parts = append([]string{fmt.Sprintf("%q:%q", field.jsonKey, value)}, parts...)
+	}
+	return "{" + strings.Join(parts, ",") + "}"
 }
 
 func writeServerConfig(t *testing.T, body string) string {
@@ -374,22 +428,219 @@ func TestLoadConfigFile__FlagsOutrankConfigFile(t *testing.T) {
 	}
 }
 
-func TestLoadConfigFile__EmptyFieldsTakeServerDefaults(t *testing.T) {
-	clearServerEnv(t)
-	path := writeServerConfig(t, `{"port": "", "data_dir": "", "version": ""}`)
+func TestLoadConfigFile__PortAndDataDirFieldResolution(t *testing.T) {
+	inputs := []struct {
+		name        string
+		include     bool
+		value       string
+		wantDefault bool
+		wantValid   bool
+	}{
+		{name: "omitted field takes default", include: false, wantDefault: true, wantValid: true},
+		{name: "explicit empty string stays empty", include: true, value: "", wantValid: false},
+		{name: "non-empty value is kept", include: true, value: "7100", wantValid: true},
+	}
 
-	cfg, err := loadConfig(&config.Flags{Config: path})
+	for _, field := range portDataDirFields() {
+		field := field
+		for _, input := range inputs {
+			input := input
+			for _, override := range []string{"no startup option", "empty startup option", "non-empty env var"} {
+				override := override
+				t.Run(field.name+"/"+input.name+"/"+override, func(t *testing.T) {
+					clearServerEnv(t)
+					body := configJSONField(field, input.include, input.value)
+					path := writeServerConfig(t, body)
+
+					flags := &config.Flags{Config: path}
+					switch override {
+					case "empty startup option":
+						flags = parseServerFlags(t, "--config="+path, field.flagName+"=")
+					case "non-empty env var":
+						t.Setenv(field.envKey, "7101")
+					}
+
+					cfg, err := loadConfig(flags)
+					if err != nil {
+						t.Fatalf("loadConfig: %v", err)
+					}
+					want := input.value
+					if input.wantDefault {
+						want = field.defaultVal
+					}
+					if got := field.value(cfg); got != want {
+						t.Errorf("%s = %q, want %q", field.name, got, want)
+					}
+					validateErr := cfg.Validate()
+					if input.wantValid {
+						if validateErr != nil {
+							t.Fatalf("Validate() = %v, want nil", validateErr)
+						}
+						return
+					}
+					if validateErr == nil || !strings.Contains(validateErr.Error(), field.jsonKey) {
+						t.Fatalf("Validate() = %v, want error naming %s", validateErr, field.jsonKey)
+					}
+					after, readErr := os.ReadFile(path)
+					if readErr != nil {
+						t.Fatalf("read config after rejected load: %v", readErr)
+					}
+					if string(after) != body {
+						t.Errorf("config file changed after rejected load: got %q, want %q", after, body)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestLoadConfigFile__NonEmptyStartupOptionOverridesFileValues(t *testing.T) {
+	clearServerEnv(t)
+	path := writeServerConfig(t, `{"port":"7000","data_dir":"/file/data"}`)
+	flags := parseServerFlags(t, "--config="+path, "--port=7200", "--data-dir=/flag/data")
+
+	cfg, err := loadConfig(flags)
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	if cfg.Port != "8080" {
-		t.Errorf("Port = %q, want 8080 default", cfg.Port)
+	if cfg.Port != "7200" {
+		t.Errorf("Port = %q, want 7200 from the flag", cfg.Port)
 	}
-	if cfg.DataDir != "./data" {
-		t.Errorf("DataDir = %q, want ./data default", cfg.DataDir)
+	if cfg.DataDir != "/flag/data" {
+		t.Errorf("DataDir = %q, want /flag/data from the flag", cfg.DataDir)
 	}
-	if cfg.Version != "1.0.0" {
-		t.Errorf("Version = %q, want 1.0.0 default", cfg.Version)
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate() = %v, want nil", err)
+	}
+}
+
+func TestLoadConfigFile__RepeatedOptionWithEmptyLastValueCancelsOverride(t *testing.T) {
+	for _, field := range portDataDirFields() {
+		field := field
+		for _, input := range []struct {
+			name      string
+			include   bool
+			value     string
+			wantValid bool
+		}{
+			{name: "omitted field takes default", include: false, wantValid: true},
+			{name: "non-empty field keeps file value", include: true, value: "7100", wantValid: true},
+			{name: "explicit empty field stays empty", include: true, value: "", wantValid: false},
+		} {
+			input := input
+			t.Run(field.name+"/"+input.name, func(t *testing.T) {
+				clearServerEnv(t)
+				path := writeServerConfig(t, configJSONField(field, input.include, input.value))
+				flags := parseServerFlags(t, "--config="+path, field.flagName+"=9001", field.flagName+"=")
+
+				cfg, err := loadConfig(flags)
+				if err != nil {
+					t.Fatalf("loadConfig: %v", err)
+				}
+				want := input.value
+				if !input.include {
+					want = field.defaultVal
+				}
+				if got := field.value(cfg); got != want {
+					t.Errorf("%s = %q, want %q", field.name, got, want)
+				}
+				validateErr := cfg.Validate()
+				if input.wantValid {
+					if validateErr != nil {
+						t.Fatalf("Validate() = %v, want nil", validateErr)
+					}
+					return
+				}
+				if validateErr == nil || !strings.Contains(validateErr.Error(), field.jsonKey) {
+					t.Fatalf("Validate() = %v, want error naming %s", validateErr, field.jsonKey)
+				}
+			})
+		}
+	}
+}
+
+func TestLoadConfigEnvironment__PortAndDataDirResolution(t *testing.T) {
+	for _, field := range portDataDirFields() {
+		field := field
+		tests := []struct {
+			name     string
+			envSet   bool
+			envValue string
+			args     []string
+			want     string
+		}{
+			{name: "unset env takes default", envSet: false, want: field.defaultVal},
+			{name: "empty env takes default", envSet: true, envValue: "", want: field.defaultVal},
+			{name: "non-empty env is used", envSet: true, envValue: "7100", want: "7100"},
+			{name: "non-empty option overrides non-empty env", envSet: true, envValue: "7100", args: []string{field.flagName + "=7200"}, want: "7200"},
+			{name: "empty option does not override non-empty env", envSet: true, envValue: "7100", args: []string{field.flagName + "="}, want: "7100"},
+			{name: "empty option with unset env takes default", envSet: false, args: []string{field.flagName + "="}, want: field.defaultVal},
+			{name: "repeated option last non-empty wins", envSet: true, envValue: "7100", args: []string{field.flagName + "=7200", field.flagName + "=7300"}, want: "7300"},
+			{name: "repeated option last empty returns to env value", envSet: true, envValue: "7100", args: []string{field.flagName + "=9001", field.flagName + "="}, want: "7100"},
+			{name: "repeated option last empty returns to default", envSet: false, args: []string{field.flagName + "=9001", field.flagName + "="}, want: field.defaultVal},
+		}
+		for _, tt := range tests {
+			tt := tt
+			t.Run(field.name+"/"+tt.name, func(t *testing.T) {
+				clearServerEnv(t)
+				if tt.envSet {
+					t.Setenv(field.envKey, tt.envValue)
+				} else {
+					unsetServerEnv(t, field.envKey)
+				}
+				flags := parseServerFlags(t, tt.args...)
+
+				cfg, err := loadConfig(flags)
+				if err != nil {
+					t.Fatalf("loadConfig: %v", err)
+				}
+				if got := field.value(cfg); got != tt.want {
+					t.Errorf("%s = %q, want %q", field.name, got, tt.want)
+				}
+				if err := cfg.Validate(); err != nil {
+					t.Errorf("Validate() = %v, want nil", err)
+				}
+			})
+		}
+	}
+}
+
+func TestLoadConfig__NegativeBusyTimeoutRejectedAndZeroAccepted(t *testing.T) {
+	clearServerEnv(t)
+	valid := writeServerConfig(t, `{"port":"7000","data_dir":"/data"}`)
+	negativeFile := writeServerConfig(t, `{"port":"7000","data_dir":"/data","busy_timeout_ms":-1}`)
+	zeroFile := writeServerConfig(t, `{"port":"7000","data_dir":"/data","busy_timeout_ms":0}`)
+	negative := -1
+	zero := 0
+
+	tests := []struct {
+		name      string
+		flags     *config.Flags
+		wantValid bool
+	}{
+		{name: "negative busy timeout from config file is rejected", flags: &config.Flags{Config: negativeFile}},
+		{name: "zero busy timeout from config file is accepted", flags: &config.Flags{Config: zeroFile}, wantValid: true},
+		{name: "negative busy timeout from option is rejected", flags: &config.Flags{Config: valid, BusyTimeoutMS: &negative}},
+		{name: "zero busy timeout from option is accepted", flags: &config.Flags{Config: valid, BusyTimeoutMS: &zero}, wantValid: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := loadConfig(tt.flags)
+			if err != nil {
+				t.Fatalf("loadConfig: %v", err)
+			}
+			validateErr := cfg.Validate()
+			if tt.wantValid {
+				if validateErr != nil {
+					t.Fatalf("Validate() = %v, want nil", validateErr)
+				}
+				return
+			}
+			if validateErr == nil || !strings.Contains(validateErr.Error(), "busy_timeout_ms") {
+				t.Fatalf("Validate() = %v, want error naming busy_timeout_ms", validateErr)
+			}
+		})
 	}
 }
 
